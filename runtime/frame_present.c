@@ -71,7 +71,6 @@ struct frame_present {
     frame_layer_t *layer;
     frame_skeleton_t *skeleton;
     frame_present_clock_t clock;
-    uint64_t predicted_interval; /* Component A exact future interval (0 = none) */
     uint64_t interval_hist[5];   /* recent cadence window for spike filtering */
     unsigned interval_count;
     int enhanced;
@@ -129,9 +128,15 @@ void frame_present_enhanced(frame_present_t *p, int on) {
 }
 int frame_present_lookahead(frame_present_t *p, const frame_identity_frame_t *future, uint64_t next_interval) {
     if (!p) return 0;
-    if (next_interval > 0 && next_interval <= FRAME_IDENTITY_GAP) {
-        p->predicted_interval = next_interval;
-        if (p->clock.ready && p->enhanced) p->clock.interval = next_interval;
+    if (next_interval > 0 && next_interval <= FRAME_IDENTITY_GAP && p->clock.ready && p->enhanced) {
+        /* Shadow speculation starts at p->vblanks, which may already be 1 VBlank
+         * past p->clock.end if the swap happened before VBlank present. Add the
+         * elapsed VBlanks so the total frame interval matches p->clock.end. */
+        uint64_t elapsed = p->vblanks >= p->clock.end ? p->vblanks - p->clock.end : 0;
+        uint64_t total = elapsed + next_interval;
+        int is_battle = future && ((future->tag & 0xffffu) == 3u);
+        if (total <= FRAME_IDENTITY_GAP && (!is_battle || (total >= 3 && total <= 6)))
+            p->clock.interval = total;
     }
     return frame_blend_lookahead(p->blend, future);
 }
@@ -185,7 +190,7 @@ void frame_present_sync(frame_present_t *p, gpu_t *guest, uint64_t polygon) {
     frame_blend_reset(p->blend); frame_layer_reset(p->layer);
     frame_skeleton_reset(p->skeleton);
     frame_present_clock_reset(&p->clock);
-    p->predicted_interval = 0; p->interval_count = 0; p->has_residual_fx = 0;
+    p->interval_count = 0; p->has_residual_fx = 0;
     p->vblanks = 0; p->failed = 0;
     ++p->totals.syncs;
 }
@@ -551,10 +556,13 @@ static void trim(frame_present_t *p, size_t to) {
 static void replay(frame_present_t *p, at_t *at, size_t until, int all) {
     size_t i = 0;
     int whole = !at || at->num >= at->den;
+    const frame_blend_info_t *info = frame_blend_info(p->blend);
+    uint64_t fx_frame_id = (p->enhanced && p->have_mark && info) ? info->number : 0;
+    int fx_is_cut = (!p->enhanced || !p->have_mark || !info || info->reason != FRAME_BLEND_KEPT) ? 1 : 0;
     if (p->renderer.between) p->renderer.between(p->renderer.context, !whole && !p->consumed);
     if (p->fx_cb) {
         float alpha = (!at || at->den == 0 || whole || p->consumed) ? 1.0f : (float)at->num / (float)at->den;
-        p->fx_cb(p->fx_ctx, alpha, p->has_residual_fx, 0);
+        p->fx_cb(p->fx_ctx, alpha, p->has_residual_fx, fx_frame_id, fx_is_cut, 0);
     }
     restore(p);
     while (i + 5 <= until) {
@@ -576,7 +584,7 @@ static void replay(frame_present_t *p, at_t *at, size_t until, int all) {
     if (p->consumed && p->mark) trim(p, p->mark);
     if (p->fx_cb) {
         float alpha = (!at || at->den == 0 || whole || p->consumed) ? 1.0f : (float)at->num / (float)at->den;
-        p->fx_cb(p->fx_ctx, alpha, p->has_residual_fx, 1);
+        p->fx_cb(p->fx_ctx, alpha, p->has_residual_fx, fx_frame_id, fx_is_cut, 1);
     }
 }
 
@@ -585,11 +593,6 @@ static void replay(frame_present_t *p, at_t *at, size_t until, int all) {
 static uint64_t stabilize_interval(frame_present_t *p, uint64_t raw) {
     uint64_t tmp[5];
     unsigned n, i, j;
-    if (p->predicted_interval > 0 && p->predicted_interval <= FRAME_IDENTITY_GAP) {
-        uint64_t pred = p->predicted_interval;
-        p->predicted_interval = 0;
-        return pred;
-    }
     if (raw == 0 || raw > FRAME_IDENTITY_GAP) { p->interval_count = 0; return raw; }
     if (p->interval_count < 5) p->interval_hist[p->interval_count++] = raw;
     else {

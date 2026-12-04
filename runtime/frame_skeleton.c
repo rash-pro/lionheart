@@ -253,10 +253,9 @@ int frame_skeleton_bone_hook(void *context, uint32_t run, uint8_t age,
                              uint32_t num, uint32_t den,
                              double m[3][3], double t[3]) {
     frame_skeleton_t *sk = context;
-    unsigned slot, k;
+    unsigned slot, x, y;
     const bone_info_t *b;
     double a, env;
-    (void)m;
     if (!sk || !sk->secondary_enabled || !den || num == 0 || num >= den || age >= SKEL_HIST_SLOTS)
         return 0;
     slot = (sk->latest + SKEL_HIST_SLOTS - age) % SKEL_HIST_SLOTS;
@@ -272,9 +271,33 @@ int frame_skeleton_bone_hook(void *context, uint32_t run, uint8_t age,
                      b->spring_delta[1] * b->spring_delta[1] +
                      b->spring_delta[2] * b->spring_delta[2];
         if (mag > 1e-4) {
-            for (k = 0; k < 3; ++k) t[k] += b->spring_delta[k] * env;
-            ++sk->stats.secondary_applied;
-            return 1;
+            /* Pure orthonormal rotation around the anchored joint origin t[3]:
+             * keeps limbs, weapons, and hair welded to their parent joint with
+             * zero stretching or seam detachment. */
+            double wx = skel_clamp(-b->spring_delta[1] * 0.008, -0.07, 0.07) * env;
+            double wy = skel_clamp( b->spring_delta[0] * 0.008, -0.07, 0.07) * env;
+            double wz = skel_clamp((b->spring_delta[0] - b->spring_delta[2]) * 0.004, -0.05, 0.05) * env;
+            double qw = 1.0, qx = wx * 0.5, qy = wy * 0.5, qz = wz * 0.5;
+            double inv = skel_root(qw * qw + qx * qx + qy * qy + qz * qz);
+            double r[3][3], out[3][3];
+            if (inv > 1e-9) {
+                qw /= inv; qx /= inv; qy /= inv; qz /= inv;
+                r[0][0] = 1.0 - 2.0 * (qy * qy + qz * qz);
+                r[0][1] = 2.0 * (qx * qy - qw * qz);
+                r[0][2] = 2.0 * (qx * qz + qw * qy);
+                r[1][0] = 2.0 * (qx * qy + qw * qz);
+                r[1][1] = 1.0 - 2.0 * (qx * qx + qz * qz);
+                r[1][2] = 2.0 * (qy * qz - qw * qx);
+                r[2][0] = 2.0 * (qx * qz - qw * qy);
+                r[2][1] = 2.0 * (qy * qz + qw * qx);
+                r[2][2] = 1.0 - 2.0 * (qx * qx + qy * qy);
+                for (x = 0; x < 3; ++x)
+                    for (y = 0; y < 3; ++y)
+                        out[x][y] = r[x][0] * m[0][y] + r[x][1] * m[1][y] + r[x][2] * m[2][y];
+                memcpy(m, out, sizeof(out));
+                ++sk->stats.secondary_applied;
+                return 1;
+            }
         }
     }
     if (b->breath_amp > 0.0) {

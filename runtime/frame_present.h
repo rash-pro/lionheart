@@ -126,9 +126,11 @@ int frame_present_bone_at(const frame_present_t *, uint32_t run, uint8_t age,
                           uint32_t num, uint32_t den, float m[3][3], float t[3]);
 
 /* Optional renderer callback (Component C): invoked before and after drawing
- * a picture with its interpolation fraction alpha in [0, 1] and whether the
- * active frame contains residual unlinked battle FX polygons. */
-typedef void (*frame_present_fx_cb_t)(void *context, float alpha, int has_residual, int end_of_draw);
+ * a picture with its interpolation fraction alpha in [0, 1], whether the
+ * active frame contains residual unlinked battle FX polygons, the active game
+ * frame number (0 when unset), and whether the frame was a scene/camera cut. */
+typedef void (*frame_present_fx_cb_t)(void *context, float alpha, int has_residual,
+                                      uint64_t frame_id, int is_cut, int end_of_draw);
 void frame_present_fx_callback(frame_present_t *, frame_present_fx_cb_t cb, void *context);
 
 /* Optional per-polygon residual FX tag callback (Component C): called right

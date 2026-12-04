@@ -65,8 +65,9 @@ void host_gpu_checkpoint(gpu_t *, int restore);
 void host_gpu_between(int on);
 /* Smooth motion A+B+C: informs Vulkan of the active sub-frame alpha in [0, 1],
  * whether the frame has residual unlinked battle FX for optical-flow morphing,
- * and tags each residual FX polygon packet during replay. */
-void host_gpu_fx_phase(float alpha, int has_residual, int end_of_draw);
+ * the active game frame id / cut flag, and tags each residual FX polygon packet
+ * during replay. */
+void host_gpu_fx_phase(float alpha, int has_residual, uint64_t frame_id, int is_cut, int end_of_draw);
 void host_gpu_fx_residual(int is_residual);
 void host_gpu_presentation(int scale_mode, int linear);
 const char *host_gpu_scaled_frames(void);

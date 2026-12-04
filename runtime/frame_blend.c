@@ -774,16 +774,22 @@ static void motion_build_cubic(motion_t *mo, const motion_t *prev_mo, const doub
         memcpy(mo->qb, qb, sizeof(qb));
         mo->cubic_rot = 1;
     }
-    /* Clamped Hermite translation tangents (only for root runs). */
+    /* Clamped Hermite translation tangents (only for moving root runs). */
     if (mo->parent < 0 && (have_prev || next_t)) {
+        double step_len = 0;
         for (x = 0; x < 3; ++x) {
             d_cur[x] = mo->t[1][x] - mo->t[0][x];
-            d_prev[x] = have_prev ? prev_mo->t[1][x] - prev_mo->t[0][x] : d_cur[x];
-            d_next[x] = next_t ? next_t[x] - mo->t[1][x] : d_cur[x];
-            mo->t_m0[x] = have_prev ? clamped_tangent(d_prev[x], d_cur[x]) : d_cur[x];
-            mo->t_m1[x] = next_t ? clamped_tangent(d_cur[x], d_next[x]) : d_cur[x];
+            step_len += d_cur[x] * d_cur[x];
         }
-        mo->cubic_pos = 1;
+        if (step_len > 2.25) {
+            for (x = 0; x < 3; ++x) {
+                d_prev[x] = have_prev ? prev_mo->t[1][x] - prev_mo->t[0][x] : d_cur[x];
+                d_next[x] = next_t ? next_t[x] - mo->t[1][x] : d_cur[x];
+                mo->t_m0[x] = have_prev ? clamped_tangent(d_prev[x], d_cur[x]) : d_cur[x];
+                mo->t_m1[x] = next_t ? clamped_tangent(d_cur[x], d_next[x]) : d_cur[x];
+            }
+            mo->cubic_pos = 1;
+        }
     }
 }
 
@@ -985,7 +991,7 @@ static void motion_at(const frame_blend_t *b, motion_t *motions, uint32_t run, u
                 for (x = 0; x < 3; ++x) t[x] = mo->t[0][x] + (mo->t[1][x] - mo->t[0][x]) * a;
         }
     }
-    if (b && b->bone_hook && num && num < den && depth == 0)
+    if (b && b->bone_hook && num && num < den)
         (void)b->bone_hook(b->bone_hook_context, run, age, num, den, m, t);
     k = mo->next++ % MOTION_CACHE;
     mo->num[k] = num; mo->den[k] = den;
@@ -1544,21 +1550,27 @@ static int leftovers(frame_blend_t *b, kept_t *cur) {
             y0 = high(q.xy[c]) < y0 ? high(q.xy[c]) : y0; y1 = high(q.xy[c]) > y1 ? high(q.xy[c]) : y1;
         }
         if (c < q.corners) continue;
-        if (!world && !(x1 < 0 || y1 < 0 || x0 >= b->screen[0] || y0 >= b->screen[1]) &&
-            !(stepped && (x0 < 0 || y0 < 0 || x1 >= b->screen[0] || y1 >= b->screen[1]))) continue;
-        if (!grow((void **)&b->leftovers, &b->leftover_capacity, b->leftover_count + 1, sizeof(*b->leftovers)) ||
-            !grow((void **)&b->vertices, &b->vertex_capacity, b->vertex_count + q.corners, sizeof(*b->vertices))) return 0;
-        l = &b->leftovers[b->leftover_count];
-        for (c = 0; c < q.corners; ++c) {
-            vertex_t *v = &b->vertices[b->vertex_count + c];
-            memset(v, 0, sizeof(*v));
-            if (stepped & (1u << c)) *v = ahead[c];
-            else if (ends(b, &q, c, v) != ENDS_OK) break;
-            l->vertex[c] = (int32_t)(b->vertex_count + c);
+        {
+            int battle_edge = b->cubic && (cur->tag & 0xffffu) == 3u && !(q.opcode & 2) &&
+                              (x0 < 0 || y0 < 0 || x1 >= b->screen[0] || y1 >= b->screen[1]) &&
+                              (x1 - x0 < 640 && y1 - y0 < 480);
+            if (!world && !battle_edge &&
+                !(x1 < 0 || y1 < 0 || x0 >= b->screen[0] || y0 >= b->screen[1]) &&
+                !(stepped && (x0 < 0 || y0 < 0 || x1 >= b->screen[0] || y1 >= b->screen[1]))) continue;
+            if (!grow((void **)&b->leftovers, &b->leftover_capacity, b->leftover_count + 1, sizeof(*b->leftovers)) ||
+                !grow((void **)&b->vertices, &b->vertex_capacity, b->vertex_count + q.corners, sizeof(*b->vertices))) return 0;
+            l = &b->leftovers[b->leftover_count];
+            for (c = 0; c < q.corners; ++c) {
+                vertex_t *v = &b->vertices[b->vertex_count + c];
+                memset(v, 0, sizeof(*v));
+                if (stepped & (1u << c)) *v = ahead[c];
+                else if (ends(b, &q, c, v) != ENDS_OK) break;
+                l->vertex[c] = (int32_t)(b->vertex_count + c);
+            }
+            if (c < q.corners) continue;
+            memcpy(l->words, prev->packets[i], sizeof(l->words));
+            l->facing = (world || battle_edge) ? facing(prev->polygons[i].xy) : 0;
         }
-        if (c < q.corners) continue;
-        memcpy(l->words, prev->packets[i], sizeof(l->words));
-        l->facing = world ? facing(prev->polygons[i].xy) : 0;
         b->vertex_count += q.corners;
         ++b->leftover_count;
     }
@@ -1608,10 +1620,22 @@ static void follow(frame_blend_t *b, const kept_t *cur) {
     }
 }
 
+static int same_tex_uv_clut(const uint32_t *a, const uint32_t *b, unsigned op, unsigned corners) {
+    unsigned c, k = 1;
+    if (!(op & 4)) return 1;
+    for (c = 0; c < corners; ++c) {
+        if (c && (op & 16)) ++k;
+        ++k; /* skip xy */
+        if (a[k] != b[k]) return 0;
+        ++k;
+    }
+    return 1;
+}
+
 /* Battle 2D HUD (ATB/HP bars, translating cursors/trigger/damage sprites) and
  * unlinked semi-transparent battle FX (ribbon strip-shift, particle clusters,
- * and 1-frame additive flashes). Runs only when cubic/enhanced mode is enabled
- * on battle frames (mode 3). */
+ * and residual FX tagging for Vulkan optical flow). Runs only when cubic mode
+ * is enabled on battle frames (mode 3). */
 static void battle_aux_plan(frame_blend_t *b, const kept_t *cur, const kept_t *prev) {
     size_t i, j;
     unsigned c;
@@ -1634,11 +1658,12 @@ static void battle_aux_plan(frame_blend_t *b, const kept_t *cur, const kept_t *p
         }
         if (all_moving) continue;
         /* 1. 2D Battle HUD: untextured monotonic bars (ATB/HP) and rigidly
-         * translating sprites/quads (cursors, trigger bar, damage numbers). */
+         * translating sprites/quads with exact UV+CLUT match (cursors, trigger
+         * bar, damage digits) so distinct glyphs never slide into each other. */
         if (!three_d && q->corners == 4) {
             int qx[4], qy[4], qminx = 32767, qmaxx = -32768, qminy = 32767, qmaxy = -32768;
             int is_tex = (q->opcode & 4) != 0;
-            int best_j = -1, best_d = 25;
+            int best_j = -1, best_d = 25, second_d = 10000;
             for (c = 0; c < 4; ++c) {
                 qx[c] = low(q->xy[c]); qy[c] = high(q->xy[c]);
                 if (qx[c] < qminx) qminx = qx[c];
@@ -1649,10 +1674,14 @@ static void battle_aux_plan(frame_blend_t *b, const kept_t *cur, const kept_t *p
             for (j = 0; j < prev->polygon_count; ++j) {
                 const frame_identity_polygon_t *r = &prev->polygons[j];
                 int rx[4], ry[4], rminx = 32767, rmaxx = -32768, rminy = 32767, rmaxy = -32768;
+                int d = 0;
                 if (used[j] || r->opcode != q->opcode || r->corners != 4) continue;
-                if (cur->coloured[i] && prev->coloured[j]) {
-                    if (is_tex && cur->pages[i] != prev->pages[j]) continue;
-                    if (!is_tex && cur->colours[i][0] != prev->colours[j][0]) continue;
+                if (!cur->coloured[i] || !prev->coloured[j]) continue;
+                if (is_tex) {
+                    if (cur->pages[i] != prev->pages[j] ||
+                        !same_tex_uv_clut(cur->packets[i], prev->packets[j], q->opcode, 4)) continue;
+                } else {
+                    if (memcmp(cur->colours[i], prev->colours[j], sizeof(cur->colours[i])) != 0) continue;
                 }
                 for (c = 0; c < 4; ++c) {
                     rx[c] = low(r->xy[c]); ry[c] = high(r->xy[c]);
@@ -1661,24 +1690,24 @@ static void battle_aux_plan(frame_blend_t *b, const kept_t *cur, const kept_t *p
                     if (ry[c] < rminy) rminy = ry[c];
                     if (ry[c] > rmaxy) rmaxy = ry[c];
                 }
-                if (!is_tex && qminy == rminy && qmaxy == rmaxy && qmaxy - qminy <= 16 &&
+                if (!is_tex && !(q->opcode & 2) && qminy == rminy && qmaxy == rmaxy && qmaxy - qminy <= 10 &&
                     ((qminx == rminx) != (qmaxx == rmaxx))) {
-                    /* Monotonic horizontal bar anchored on left or right edge. */
-                    int dl = abs(qminx - rminx), dr = abs(qmaxx - rmaxx);
-                    if (dl + dr > 0 && dl + dr < best_d) {
-                        best_d = dl + dr; best_j = (int)j;
-                    }
+                    /* Monotonic horizontal opaque bar anchored on left or right edge. */
+                    d = abs(qminx - rminx) + abs(qmaxx - rmaxx);
                 } else if (qmaxx - qminx == rmaxx - rminx && qmaxy - qminy == rmaxy - rminy &&
-                           qmaxx - qminx <= 64 && qmaxy - qminy <= 64) {
+                           qmaxx - qminx <= 48 && qmaxy - qminy <= 48) {
                     /* Rigidly translating UI sprite / cursor / damage digit. */
-                    int dx = qx[0] - rx[0], dy = qy[0] - ry[0], d = abs(dx) > abs(dy) ? abs(dx) : abs(dy);
-                    int rigid = d > 0 && d < best_d;
+                    int dx = qx[0] - rx[0], dy = qy[0] - ry[0];
+                    int dist = abs(dx) > abs(dy) ? abs(dx) : abs(dy);
+                    int rigid = dist > 0 && dist < 25;
                     for (c = 1; c < 4 && rigid; ++c)
                         if (qx[c] - rx[c] != dx || qy[c] - ry[c] != dy) rigid = 0;
-                    if (rigid) { best_d = d; best_j = (int)j; }
+                    if (rigid) d = dist;
                 }
+                if (d > 0 && d < best_d) { second_d = best_d; best_d = d; best_j = (int)j; }
+                else if (d > 0 && d < second_d) second_d = d;
             }
-            if (best_j >= 0) {
+            if (best_j >= 0 && best_d * 2 <= second_d) {
                 used[best_j] = 1;
                 b->aux[i].kind = AUX_2D_HUD;
                 b->aux[i].corners = 4;
@@ -1687,9 +1716,14 @@ static void battle_aux_plan(frame_blend_t *b, const kept_t *cur, const kept_t *p
                 continue;
             }
             if (!(q->opcode & 2)) continue;
+            /* Static translucent battle UI windows (bottom-screen opaque-like
+             * rectangles) stay crisp and are never treated as spell FX. */
+            if (!is_tex && qmaxy >= b->screen[1] - 80 && (qmaxx - qminx) >= 60 && (qmaxy - qminy) >= 32)
+                continue;
         }
         /* 2. Semi-transparent unlinked battle FX: ribbon strip-shift, particle
-         * centroid cluster matching, and ephemeral flash smoothing. */
+         * centroid cluster matching, and residual FX classification for Vulkan
+         * optical flow (never dimming steady spells to 25%!). */
         if ((q->opcode & 2) && !b->hidden[i]) {
             int qcx = 0, qcy = 0, qrad = 0, best_j = -1, second_d = 10000, best_d = 33;
             int ribbon_j = -1;
@@ -2178,21 +2212,9 @@ unsigned frame_blend_colours(const frame_blend_t *b, uint64_t serial, uint32_t n
     const uint32_t *from, *to;
     unsigned c, a, mask = 0, op;
     if (serial < b->info.first_polygon || i >= b->info.polygon_count || !den || num > den) return 0;
-    /* Ephemeral 1-frame semi-transparent battle flashes: smooth intensity ramp
-     * across sub-frames so 15fps flashes shimmer instead of strobing. */
-    if (b->cubic && b->aux && b->aux[i].kind == AUX_FX_FLASH && num < den && cur->coloured[i]) {
-        uint32_t ramp_num = num * 3 + den;
-        uint32_t ramp_den = den * 4;
-        to = cur->colours[i];
-        for (c = 0; c < cur->polygons[i].corners; ++c) {
-            uint32_t out = 0;
-            for (a = 0; a < 24; a += 8)
-                out |= (uint32_t)between(0, (int32_t)((to[c] >> a) & 255u), ramp_num, ramp_den) << a;
-            colours[c] = out;
-            if (out != to[c]) mask |= 1u << c;
-        }
-        return mask;
-    }
+    /* Unmatched semi-transparent battle FX keep their full recorded colour so
+     * steady auras/beams never strobe at 15 Hz; Vulkan's residual optical-flow
+     * morph layer handles their smooth temporal transitions instead. */
     if (b->before[i] < 0 ||
         cur->polygons[i].age[0] > 1 || kept_seen(b, cur->polygons[i].age[0])->reason != FRAME_BLEND_KEPT) return 0;
     op = cur->polygons[i].opcode;
@@ -2255,7 +2277,7 @@ int frame_blend_lookahead(frame_blend_t *b, const frame_identity_frame_t *future
         int32_t fut_idx = -1;
         double fm[3][3], ft[3], rot0[3][3], p0[3][3], rot1[3][3], p1[3][3], delta[3][3], next_turn[4];
         unsigned x, y;
-        if (mo->kind != MOTION_TURN || mo->unwrapped) continue;
+        if (mo->kind != MOTION_TURN || mo->unwrapped || mo->relative) continue;
         /* Match run i in cur to a unique run with identical key in future. */
         for (j = 0; j < b->future.run_count; ++j) {
             const frame_identity_run_t *fr = &b->future.runs[j];
@@ -2301,22 +2323,41 @@ int frame_blend_is_residual(const frame_blend_t *b, uint64_t serial) {
     uint64_t i;
     unsigned c;
     const kept_t *cur;
+    const frame_identity_polygon_t *q;
     if (!b || serial < b->info.first_polygon) return 0;
     i = serial - b->info.first_polygon;
     if (i >= b->info.polygon_count || b->hidden[i]) return 0;
     cur = kept_seen(b, 0);
-    if (!cur->valid) return 0;
+    if (!cur->valid || (cur->tag & 0xffffu) != 3u) return 0;
+    q = &cur->polygons[i];
     /* Cleanly-tracked 2D HUD or ribbons/particles are NOT residual. */
     if (b->cubic && b->aux) {
         if (b->aux[i].kind == AUX_FX_FLASH) return 1;
         if (b->aux[i].kind >= AUX_2D_HUD && b->aux[i].kind <= AUX_FX_PARTICLE) return 0;
     }
-    /* Unlinked or held 3D/semi-transparent FX polygons go to the residual layer. */
+    /* Unlinked or held semi-transparent 3D battle FX polygons go to the
+     * residual layer. Never tag opaque 3D geometry (bosses, characters, floor)
+     * so optical flow never smudges sharp opaque meshes. */
     if (b->corners[i][0] >= 0) {
-        for (c = 0; c < cur->polygons[i].corners; ++c)
+        if (!(q->opcode & 2u)) return 0;
+        for (c = 0; c < q->corners; ++c)
             if (b->vertices[b->corners[i][c]].pinned) return 1;
         return 0;
     }
-    /* Non-projected semi-transparent polygons in battle are CPU FX billboards. */
-    return ((cur->tag & 0xffffu) == 3u && (cur->polygons[i].opcode & 2u)) ? 1 : 0;
+    /* Non-projected semi-transparent polygons in battle are CPU FX billboards,
+     * excluding wide untextured bottom-screen battle UI panels. */
+    if (q->opcode & 2u) {
+        if (!(q->opcode & 4u) && b->screen[1] > 0) {
+            int x0 = low(q->xy[0]), x1 = x0, y0 = high(q->xy[0]);
+            for (c = 1; c < q->corners; ++c) {
+                int x = low(q->xy[c]), y = high(q->xy[c]);
+                if (x < x0) x0 = x;
+                if (x > x1) x1 = x;
+                if (y < y0) y0 = y;
+            }
+            if (y0 >= (b->screen[1] * 65) / 100 && (x1 - x0) >= 48) return 0;
+        }
+        return 1;
+    }
+    return 0;
 }

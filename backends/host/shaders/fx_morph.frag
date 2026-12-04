@@ -33,7 +33,7 @@ void main() {
     vec4 base_c = texture(base_img, uv);
 
     int count = int(pc.rect_count + 0.5);
-    if (count <= 0 || pc.alpha <= 0.001 || pc.alpha >= 0.999) {
+    if (count <= 0 || pc.alpha >= 0.999) {
         out_color = base_c;
         return;
     }
@@ -55,7 +55,7 @@ void main() {
     float temporal_diff = length(cur_c.rgb - prev_c.rgb);
 
     // Keep crisp stationary pixels inside the residual bounding box untouched.
-    float fx_activity = smoothstep(0.035, 0.14, temporal_diff);
+    float fx_activity = smoothstep(0.015, 0.08, temporal_diff);
     float w = mask * fx_activity;
     if (w <= 0.001) {
         out_color = base_c;

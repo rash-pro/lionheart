@@ -139,36 +139,39 @@ struct Backend {
     bool between=false;
     bool hd_frame_ended=false;
     // Component C: Segmented Residual FX optical-flow morphing (battle magic/summons/CPU FX).
-    ImageHandle fx_prev, fx_cur, fx_flow, fx_out;
+    ImageHandle fx_prev, fx_cur, fx_latest, fx_flow, fx_out;
     float fx_alpha=1.0f;
+    uint64_t fx_frame_id=0, fx_prev_frame=0, fx_cur_frame=0, fx_latest_frame=0, fx_flow_frame=0;
+    bool fx_is_cut=true;
     bool fx_has_residual=false;
     bool fx_in_residual=false;
     struct FxRect { float x0, y0, x1, y1; };
-    std::vector<FxRect> fx_rects;
-    void add_fx_rect(float x0,float y0,float x1,float y1) {
+    std::vector<FxRect> fx_rects, fx_cur_rects, fx_prev_rects;
+    static void push_fx_rect(std::vector<FxRect> &rects,float x0,float y0,float x1,float y1) {
         x0=std::clamp(x0,0.0f,1.0f); y0=std::clamp(y0,0.0f,1.0f);
         x1=std::clamp(x1,0.0f,1.0f); y1=std::clamp(y1,0.0f,1.0f);
         if (x1<=x0 || y1<=y0) return;
-        const float pad=0.02f;
-        for (auto &r:fx_rects) {
+        const float pad=0.04f;
+        for (auto &r:rects) {
             if (x0<=r.x1+pad && x1>=r.x0-pad && y0<=r.y1+pad && y1>=r.y0-pad) {
                 r.x0=std::min(r.x0,x0); r.y0=std::min(r.y0,y0);
                 r.x1=std::max(r.x1,x1); r.y1=std::max(r.y1,y1);
                 return;
             }
         }
-        if (fx_rects.size()<6) { fx_rects.push_back({x0,y0,x1,y1}); return; }
+        if (rects.size()<6) { rects.push_back({x0,y0,x1,y1}); return; }
         // Merge into the nearest existing rect to stay within the 6-rect push-constant cap.
         size_t best=0; float best_cost=1e9f;
-        for (size_t i=0;i<fx_rects.size();++i) {
-            float nx0=std::min(fx_rects[i].x0,x0), ny0=std::min(fx_rects[i].y0,y0);
-            float nx1=std::max(fx_rects[i].x1,x1), ny1=std::max(fx_rects[i].y1,y1);
-            float cost=(nx1-nx0)*(ny1-ny0)-(fx_rects[i].x1-fx_rects[i].x0)*(fx_rects[i].y1-fx_rects[i].y0);
+        for (size_t i=0;i<rects.size();++i) {
+            float nx0=std::min(rects[i].x0,x0), ny0=std::min(rects[i].y0,y0);
+            float nx1=std::max(rects[i].x1,x1), ny1=std::max(rects[i].y1,y1);
+            float cost=(nx1-nx0)*(ny1-ny0)-(rects[i].x1-rects[i].x0)*(rects[i].y1-rects[i].y0);
             if (cost<best_cost) { best_cost=cost; best=i; }
         }
-        fx_rects[best].x0=std::min(fx_rects[best].x0,x0); fx_rects[best].y0=std::min(fx_rects[best].y0,y0);
-        fx_rects[best].x1=std::max(fx_rects[best].x1,x1); fx_rects[best].y1=std::max(fx_rects[best].y1,y1);
+        rects[best].x0=std::min(rects[best].x0,x0); rects[best].y0=std::min(rects[best].y0,y0);
+        rects[best].x1=std::max(rects[best].x1,x1); rects[best].y1=std::max(rects[best].y1,y1);
     }
+    void add_fx_rect(float x0,float y0,float x1,float y1) { push_fx_rect(fx_rects,x0,y0,x1,y1); }
     // VRAM in blocks of 16x16 pixels: a palette next to the picture must not
     // share a block with it.
     struct Blocks {
@@ -402,6 +405,7 @@ struct Backend {
 #endif
         for (auto &scanout:scanouts) scanout.reset();
         crt_lines.reset(); crt_beam.reset(); crt_glow_h.reset(); crt_glow.reset(); output.reset(); capture_output.reset();
+        fx_prev.reset(); fx_cur.reset(); fx_latest.reset(); fx_flow.reset(); fx_out.reset();
 #ifdef FF8_GUI
         gui_backdrop.reset(); gui_backdrop_valid=false; invalidate_gui_composed();
 #endif
@@ -1543,36 +1547,69 @@ void run_pass(CommandBuffer &cmd,Image &target,Program &prog,std::initializer_li
         for_transfer ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
         for_transfer ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_SHADER_READ_BIT);
 }
+void copy_to_sampled(CommandBuffer &cmd,Device &device,ImageHandle &dst,const Image &src) {
+    const VkImageUsageFlags copy_sampled=VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    ensure_image(device,dst,src.get_width(),src.get_height(),src.get_format(),copy_sampled);
+    cmd.image_barrier(*dst,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,0,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
+    cmd.copy_image(*dst,src);
+    cmd.image_barrier(*dst,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT);
+}
 void fx_apply_residual_morph(Backend &b) {
     if (!b.image || !b.checkpoints) return;
     unsigned w=b.image->get_width(), h=b.image->get_height();
     if (w<8 || h<8) return;
-    const VkImageUsageFlags copy_sampled=VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    auto &cmd=*b.renderer->command_buffer_hack_fixme();
-    if (b.fx_alpha>=0.999f) {
-        if (!b.fx_has_residual) return;
-        std::swap(b.fx_prev,b.fx_cur);
-        ensure_image(*b.device,b.fx_cur,w,h,b.image->get_format(),copy_sampled);
-        cmd.image_barrier(*b.fx_cur,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,0,
-            VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
-        cmd.copy_image(*b.fx_cur,*b.image);
-        cmd.image_barrier(*b.fx_cur,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,
-            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT);
+    if (b.fx_frame_id==0) {
+        b.fx_prev_frame=b.fx_cur_frame=b.fx_latest_frame=b.fx_flow_frame=0;
+        b.fx_cur_rects.clear(); b.fx_prev_rects.clear();
         return;
     }
-    if (!b.fx_has_residual || b.fx_alpha<=0.001f || b.fx_rects.empty() || !b.fx_prev || !b.fx_cur) return;
+    auto &cmd=*b.renderer->command_buffer_hack_fixme();
+    // On the first scanout of a new game frame N, promote the last raw scanout
+    // of frame N-1 into fx_prev (unless this frame was a camera/scene cut) and
+    // snapshot raw frame N into fx_cur so 3D backgrounds match closely and only
+    // residual FX pixels differ between fx_prev and fx_cur.
+    if (b.fx_frame_id!=b.fx_cur_frame) {
+        if (!b.fx_is_cut && b.fx_latest && b.fx_latest_frame>0 && b.fx_latest_frame+1==b.fx_frame_id) {
+            std::swap(b.fx_prev,b.fx_latest);
+            b.fx_prev_frame=b.fx_latest_frame;
+            b.fx_prev_rects=b.fx_cur_rects;
+        } else {
+            b.fx_prev_frame=0;
+            b.fx_prev_rects.clear();
+        }
+        copy_to_sampled(cmd,*b.device,b.fx_cur,*b.image);
+        b.fx_cur_frame=b.fx_frame_id;
+        b.fx_cur_rects=b.fx_rects;
+        b.fx_flow_frame=0;
+    }
+    // Always retain the latest raw (un-morphed) scanout of frame N so frame N+1
+    // receives the closest 3D pose (~alpha=0.75..1.0 of N) as its fx_prev.
+    copy_to_sampled(cmd,*b.device,b.fx_latest,*b.image);
+    b.fx_latest_frame=b.fx_frame_id;
+    if (b.fx_is_cut || b.fx_alpha>=0.999f) return;
+    if (!b.fx_prev || !b.fx_cur || b.fx_prev_frame==0 || b.fx_prev_frame+1!=b.fx_cur_frame) return;
     if (b.fx_prev->get_width()!=w || b.fx_prev->get_height()!=h ||
         b.fx_cur->get_width()!=w || b.fx_cur->get_height()!=h) return;
-    unsigned fw=std::max(16u,w/4), fh=std::max(16u,h/4);
+    // Union current and previous residual FX rects so newly-appearing and
+    // newly-vanishing spell flashes both transition smoothly across [0, 1).
+    std::vector<Backend::FxRect> rects=b.fx_rects;
+    for (const auto &r:b.fx_prev_rects) Backend::push_fx_rect(rects,r.x0,r.y0,r.x1,r.y1);
+    if (rects.empty()) return;
+    unsigned fw=std::max(16u,w/2), fh=std::max(16u,h/2);
     const VkImageUsageFlags flow_usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT;
     const VkImageUsageFlags out_usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_SAMPLED_BIT;
     ensure_image(*b.device,b.fx_flow,fw,fh,VK_FORMAT_R16G16B16A16_SFLOAT,flow_usage);
     ensure_image(*b.device,b.fx_out,w,h,b.image->get_format(),out_usage);
-    float flow_push[4]={1.0f/float(fw),1.0f/float(fh),0.06f,0.06f};
-    run_pass(cmd,*b.fx_flow,program(*b.device,fx_flow_frag),
-             {&b.fx_prev->get_view(),&b.fx_cur->get_view()},flow_push,sizeof(flow_push),false);
+    if (b.fx_flow_frame!=b.fx_cur_frame) {
+        float flow_push[4]={1.0f/float(fw),1.0f/float(fh),0.06f,0.06f};
+        run_pass(cmd,*b.fx_flow,program(*b.device,fx_flow_frag),
+                 {&b.fx_prev->get_view(),&b.fx_cur->get_view()},flow_push,sizeof(flow_push),false);
+        b.fx_flow_frame=b.fx_cur_frame;
+    }
     cmd.image_barrier(*b.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT,
         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT);
@@ -1580,10 +1617,10 @@ void fx_apply_residual_morph(Backend &b) {
     morph_push.alpha=b.fx_alpha;
     morph_push.inv_w=1.0f/float(w);
     morph_push.inv_h=1.0f/float(h);
-    morph_push.rect_count=float(std::min<size_t>(b.fx_rects.size(),6));
-    for (size_t i=0;i<b.fx_rects.size() && i<6;++i) {
-        morph_push.rects[i][0]=b.fx_rects[i].x0; morph_push.rects[i][1]=b.fx_rects[i].y0;
-        morph_push.rects[i][2]=b.fx_rects[i].x1; morph_push.rects[i][3]=b.fx_rects[i].y1;
+    morph_push.rect_count=float(std::min<size_t>(rects.size(),6));
+    for (size_t i=0;i<rects.size() && i<6;++i) {
+        morph_push.rects[i][0]=rects[i].x0; morph_push.rects[i][1]=rects[i].y0;
+        morph_push.rects[i][2]=rects[i].x1; morph_push.rects[i][3]=rects[i].y1;
     }
     run_pass(cmd,*b.fx_out,program(*b.device,fx_morph_frag),
              {&b.image->get_view(),&b.fx_prev->get_view(),&b.fx_cur->get_view(),&b.fx_flow->get_view()},
@@ -2134,11 +2171,13 @@ extern "C" void host_gpu_between(int on) {
     backend->reading.clear();
     backend->between=on!=0;
 }
-extern "C" void host_gpu_fx_phase(float alpha,int has_residual,int end_of_draw) {
+extern "C" void host_gpu_fx_phase(float alpha,int has_residual,uint64_t frame_id,int is_cut,int end_of_draw) {
     if (!backend) return;
     if (!end_of_draw) {
         backend->fx_alpha=alpha;
         backend->fx_has_residual=has_residual!=0;
+        backend->fx_frame_id=frame_id;
+        backend->fx_is_cut=is_cut!=0;
         backend->fx_in_residual=false;
         backend->fx_rects.clear();
         hd_scene.set_smooth_alpha(alpha);

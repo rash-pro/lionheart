@@ -170,9 +170,10 @@ static void sink(void *context, const frame_identity_frame_t *f) {
 static void keep(void *context) { (void)context; host_gpu_checkpoint(frame_present_gpu(h.present), 0); }
 static void put_back(void *context) { (void)context; host_gpu_checkpoint(frame_present_gpu(h.present), 1); }
 static void between(void *context, int on) { (void)context; host_gpu_between(on); }
-static void fx_phase(void *context, float alpha, int has_residual, int end_of_draw) {
+static void fx_phase(void *context, float alpha, int has_residual,
+                     uint64_t frame_id, int is_cut, int end_of_draw) {
     (void)context;
-    host_gpu_fx_phase(alpha, has_residual, end_of_draw);
+    host_gpu_fx_phase(alpha, has_residual, frame_id, is_cut, end_of_draw);
 }
 static void fx_residual(void *context, int is_residual) {
     (void)context;

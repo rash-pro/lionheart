@@ -409,15 +409,24 @@ static int run_skeleton_secondary(void) {
     /* Query at a fresh denominator to bypass cache. */
     frame_blend_bone_at(b, 2, 0, 1, 2, bm_no_sec, bt_no_sec);
     {
-        double sec_delta = fabs((double)bt_mid[0] - bt_no_sec[0]);
+        double rot_delta = 0.0;
+        double trans_delta = fabs((double)bt_mid[0] - bt_no_sec[0]) +
+                             fabs((double)bt_mid[1] - bt_no_sec[1]) +
+                             fabs((double)bt_mid[2] - bt_no_sec[2]);
+        unsigned x, y;
         int ends_ok = fabs((double)bt0[0] - (60.0 + 4.0 * 12.0)) < 0.01 &&
                       fabs((double)bt1[0] - (60.0 + 9.0 * 12.0)) < 0.01;
-        printf("skeleton-secondary: actors=%u bones=%u leaves=%u applied=%llu sec_delta=%.3f ends_ok=%d\n",
-               st.actors, st.bones, st.leaf_bones, (unsigned long long)st.secondary_applied, sec_delta, ends_ok);
+        for (x = 0; x < 3; ++x)
+            for (y = 0; y < 3; ++y)
+                rot_delta += fabs((double)bm_mid[x][y] - bm_no_sec[x][y]);
+        printf("skeleton-secondary: actors=%u bones=%u leaves=%u applied=%llu rot_delta=%.4f trans_delta=%.4f ends_ok=%d\n",
+               st.actors, st.bones, st.leaf_bones, (unsigned long long)st.secondary_applied,
+               rot_delta, trans_delta, ends_ok);
         frame_identity_stop();
         frame_skeleton_destroy(sk); frame_blend_destroy(b);
         free(g); free(c);
-        return (st.actors >= 1 && st.leaf_bones >= 1 && st.secondary_applied > 0 && sec_delta > 0.1 && ends_ok) ? 0 : 1;
+        return (st.actors >= 1 && st.leaf_bones >= 1 && st.secondary_applied > 0 &&
+                rot_delta > 0.01 && trans_delta < 1e-4 && ends_ok) ? 0 : 1;
     }
 }
 
@@ -440,10 +449,13 @@ static int run_battle_hud_fx(void) {
     frame_identity_start(g, &cfg);
     gpu_gp1(g, 0x05000000u | (240u << 10));
 
+    /* Poly 4: Two distinct textured 2D glyphs on the same page must NOT pair/slide! */
     for (f = 0; f < 2; ++f) {
         int16_t bar_w = (int16_t)(40 + f * 12);
         int16_t cur_x = (int16_t)(100 + f * 8);
         int16_t rib_x = (int16_t)(160 + f * 10);
+        uint32_t glyph_pkt[9];
+        unsigned k;
         /* Poly 0: 2D Battle ATB bar (untextured flat quad, left edge fixed, right edge grows). */
         emit_quad(g, 0x28ff8000u, pack_xy(20, 200), pack_xy(20 + bar_w, 200),
                   pack_xy(20, 208), pack_xy(20 + bar_w, 208));
@@ -453,10 +465,21 @@ static int run_battle_hud_fx(void) {
         /* Poly 2: Semi-transparent FX ribbon advancing (strip-shift: shares 2 corners). */
         emit_quad(g, 0x2a8080ffu, pack_xy(rib_x, 60), pack_xy(rib_x + 10, 60),
                   pack_xy(rib_x, 80), pack_xy(rib_x + 10, 80));
-        /* Poly 3 (only frame 1): 1-frame ephemeral additive flash! */
+        /* Poly 3 (only frame 1): 1-frame ephemeral additive flash -> residual FX, no color dimming! */
         if (f == 1)
             emit_quad(g, 0x2affffffu, pack_xy(240, 40), pack_xy(270, 40),
                       pack_xy(240, 70), pack_xy(270, 70));
+        /* Poly 4: Textured 2D digit glyph whose UV changes between frame 0 and frame 1. */
+        glyph_pkt[0] = 0x2c808080u;
+        glyph_pkt[1] = pack_xy((int16_t)(50 + f * 6), 210);
+        glyph_pkt[2] = (uint32_t)(f * 16u) | (0u << 8) | (1u << 16);
+        glyph_pkt[3] = pack_xy((int16_t)(58 + f * 6), 210);
+        glyph_pkt[4] = (uint32_t)(f * 16u + 8u) | (0u << 8) | (0u << 16);
+        glyph_pkt[5] = pack_xy((int16_t)(50 + f * 6), 220);
+        glyph_pkt[6] = (uint32_t)(f * 16u) | (10u << 8);
+        glyph_pkt[7] = pack_xy((int16_t)(58 + f * 6), 220);
+        glyph_pkt[8] = (uint32_t)(f * 16u + 8u) | (10u << 8);
+        for (k = 0; k < 9; ++k) gpu_gp0(g, glyph_pkt[k]);
         emit_swap(g, f, 4);
     }
     base = frame_blend_info(b)->first_polygon;
@@ -467,18 +490,22 @@ static int run_battle_hud_fx(void) {
     res_bar = frame_blend_is_residual(b, base + 0);
     res_rib = frame_blend_is_residual(b, base + 2);
     res_flash = frame_blend_is_residual(b, base + 3);
-
-    printf("battle-hud-fx: bar=%x(x1=%d) cur=%x(x0=%d) rib=%x(x0=%d) flash=%x res=%d/%d/%d\n",
-           m_bar, (int)(int16_t)(xy_bar[1] & 0xffffu),
-           m_cur, (int)(int16_t)(xy_cur[0] & 0xffffu),
-           m_rib, (int)(int16_t)(xy_rib[0] & 0xffffu),
-           m_flash, res_bar, res_rib, res_flash);
-    frame_identity_stop();
-    frame_blend_destroy(b); free(g); free(c);
-    return (m_bar == 0xf && (int16_t)(xy_bar[1] & 0xffffu) == 66 &&
-            m_cur == 0xf && (int16_t)(xy_cur[0] & 0xffffu) == 104 &&
-            m_rib == 0xf && (int16_t)(xy_rib[0] & 0xffffu) == 165 &&
-            m_flash == 0xf && res_bar == 0 && res_rib == 0 && res_flash == 1) ? 0 : 1;
+    {
+        uint32_t xy_glyph[4];
+        unsigned m_glyph = frame_blend_polygon(b, base + 4, 2, 4, xy_glyph, NULL);
+        printf("battle-hud-fx: bar=%x(x1=%d) cur=%x(x0=%d) rib=%x(x0=%d) flash=%x glyph=%x res=%d/%d/%d\n",
+               m_bar, (int)(int16_t)(xy_bar[1] & 0xffffu),
+               m_cur, (int)(int16_t)(xy_cur[0] & 0xffffu),
+               m_rib, (int)(int16_t)(xy_rib[0] & 0xffffu),
+               m_flash, m_glyph, res_bar, res_rib, res_flash);
+        frame_identity_stop();
+        frame_blend_destroy(b); free(g); free(c);
+        return (m_bar == 0xf && (int16_t)(xy_bar[1] & 0xffffu) == 66 &&
+                m_cur == 0xf && (int16_t)(xy_cur[0] & 0xffffu) == 104 &&
+                m_rib == 0xf && (int16_t)(xy_rib[0] & 0xffffu) == 165 &&
+                m_flash == 0 && m_glyph == 0 &&
+                res_bar == 0 && res_rib == 0 && res_flash == 1) ? 0 : 1;
+    }
 }
 
 int main(int argc, char **argv) {

@@ -104,8 +104,14 @@ static void shadow_display_start(void *context, uint32_t start) {
     frame_lookahead_t *la = context;
     if (!la->have_start) { la->display_start = start; la->have_start = 1; return; }
     if (start != la->display_start && !la->done) {
+        /* Ignore early housekeeping GP1(05h) writes before any 3D projections
+         * have been recorded for the next game frame. */
+        if (!la->projection_count || la->vblanks == 0) {
+            la->display_start = start;
+            return;
+        }
         la->done = 1;
-        la->interval = la->vblanks ? la->vblanks : 1;
+        la->interval = la->vblanks;
         /* Arm immediate clean stop at the next instruction boundary. */
         la->cpu->instruction_limit = c_instructions(la->cpu) + 1;
     }
