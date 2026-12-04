@@ -480,6 +480,19 @@ static int run_battle_hud_fx(void) {
         glyph_pkt[7] = pack_xy((int16_t)(58 + f * 6), 220);
         glyph_pkt[8] = (uint32_t)(f * 16u + 8u) | (10u << 8);
         for (k = 0; k < 9; ++k) gpu_gp0(g, glyph_pkt[k]);
+        /* Poly 5: 15-bit direct-color framebuffer feedback swirl strip (op=2e, tpage=0x0178,
+         * depth=2) shifting sideways by 4px: must NOT be strip-shifted (avoids vertical
+         * barcode seams during battle entry swirl) and must route to residual FX! */
+        glyph_pkt[0] = 0x2e404040u;
+        glyph_pkt[1] = pack_xy((int16_t)(180 + f * 4), 0);
+        glyph_pkt[2] = 0x0080u;
+        glyph_pkt[3] = pack_xy((int16_t)(184 + f * 4), 0);
+        glyph_pkt[4] = 0x0084u | (0x0178u << 16);
+        glyph_pkt[5] = pack_xy((int16_t)(180 + f * 4), 223);
+        glyph_pkt[6] = 0xdf80u;
+        glyph_pkt[7] = pack_xy((int16_t)(184 + f * 4), 223);
+        glyph_pkt[8] = 0xdf84u;
+        for (k = 0; k < 9; ++k) gpu_gp0(g, glyph_pkt[k]);
         emit_swap(g, f, 4);
     }
     base = frame_blend_info(b)->first_polygon;
@@ -491,20 +504,22 @@ static int run_battle_hud_fx(void) {
     res_rib = frame_blend_is_residual(b, base + 2);
     res_flash = frame_blend_is_residual(b, base + 3);
     {
-        uint32_t xy_glyph[4];
+        uint32_t xy_glyph[4], xy_fb[4];
         unsigned m_glyph = frame_blend_polygon(b, base + 4, 2, 4, xy_glyph, NULL);
-        printf("battle-hud-fx: bar=%x(x1=%d) cur=%x(x0=%d) rib=%x(x0=%d) flash=%x glyph=%x res=%d/%d/%d\n",
+        unsigned m_fb = frame_blend_polygon(b, base + 5, 2, 4, xy_fb, NULL);
+        int res_fb = frame_blend_is_residual(b, base + 5);
+        printf("battle-hud-fx: bar=%x(x1=%d) cur=%x(x0=%d) rib=%x(x0=%d) flash=%x glyph=%x fb=%x res=%d/%d/%d/%d\n",
                m_bar, (int)(int16_t)(xy_bar[1] & 0xffffu),
                m_cur, (int)(int16_t)(xy_cur[0] & 0xffffu),
                m_rib, (int)(int16_t)(xy_rib[0] & 0xffffu),
-               m_flash, m_glyph, res_bar, res_rib, res_flash);
+               m_flash, m_glyph, m_fb, res_bar, res_rib, res_flash, res_fb);
         frame_identity_stop();
         frame_blend_destroy(b); free(g); free(c);
         return (m_bar == 0xf && (int16_t)(xy_bar[1] & 0xffffu) == 66 &&
                 m_cur == 0xf && (int16_t)(xy_cur[0] & 0xffffu) == 104 &&
                 m_rib == 0xf && (int16_t)(xy_rib[0] & 0xffffu) == 165 &&
-                m_flash == 0 && m_glyph == 0 &&
-                res_bar == 0 && res_rib == 0 && res_flash == 1) ? 0 : 1;
+                m_flash == 0 && m_glyph == 0 && m_fb == 0 &&
+                res_bar == 0 && res_rib == 0 && res_flash == 1 && res_fb == 1) ? 0 : 1;
     }
 }
 

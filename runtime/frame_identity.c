@@ -647,29 +647,48 @@ static int pair_points(segment_t *cur, const segment_t *prev) {
         }
     }
     /* Secondary sea-wave pass: animated ocean vertices move by step in (x, z)
-     * while bobbing slightly in y (0 < |dy| <= 32). Only pair when there is a
-     * single consistent (x, z) place in the previous frame so static terrain
-     * and cliffs with stacked y values are never confused. */
+     * while bobbing slightly in y (0 < |dy| <= 12). Only pair when the previous
+     * (x, z) vertex was NOT already paired as static terrain, is unique in (x, z),
+     * and shares the run's consistent previous setup so static cliffs/canyons are
+     * never mis-paired or forced into contagion pinning. */
     {
         size_t missing = 0;
+        uint8_t *prev_used = NULL;
         for (run = 0; run < cur->run_count; ++run) {
             const frame_identity_run_t *r = &cur->runs[run];
             if (r->match >= 0 || !zero_translation(cur, (uint32_t)run)) continue;
             for (i = r->first; i < (size_t)r->first + r->count; ++i)
                 if (cur->projections[i].match < 0) ++missing;
         }
-        if (missing) {
+        if (missing && prev->projection_count) {
             table_t *sea = &s.sea_points;
             int32_t *sea_next;
             if (!grow((void **)&s.sea_next, &s.sea_capacity, prev->projection_count, sizeof(*s.sea_next)) ||
                 !table_reset(sea, prev->projection_count)) return 0;
+            prev_used = calloc(prev->projection_count, 1);
+            if (!prev_used) return 0;
+            for (i = 0; i < cur->projection_count; ++i) {
+                int32_t m = cur->projections[i].match;
+                if (m >= 0 && (size_t)m < prev->projection_count) prev_used[m] = 1;
+            }
             sea_next = s.sea_next;
             for (i = prev->projection_count; i-- > 0;)
                 if (prev->projections[i].run < prev->run_count && zero_translation(prev, prev->projections[i].run))
                     table_chain(sea, sea_key(prev->projections[i].input, NULL), (int32_t)i, sea_next);
             for (run = 0; run < cur->run_count; ++run) {
                 const frame_identity_run_t *r = &cur->runs[run];
+                const frame_identity_setup_t *run_then = NULL;
+                int run_one = 1;
                 if (r->match >= 0 || !zero_translation(cur, (uint32_t)run)) continue;
+                for (i = r->first; i < (size_t)r->first + r->count && run_one; ++i) {
+                    int32_t m = cur->projections[i].match;
+                    const frame_identity_setup_t *st;
+                    if (m < 0) continue;
+                    st = &prev->setups[prev->runs[prev->projections[m].run].setup];
+                    if (!run_then) run_then = st;
+                    else if (memcmp(run_then, st, sizeof(*st))) run_one = 0;
+                }
+                if (!run_one) continue;
                 for (i = r->first; i < (size_t)r->first + r->count; ++i) {
                     frame_identity_projection_t *p = &cur->projections[i];
                     uint64_t sk;
@@ -682,13 +701,20 @@ static int pair_points(segment_t *cur, const segment_t *prev) {
                     if (first < 0) continue;
                     for (k = first; k >= 0 && ok; k = sea_next[k]) {
                         int32_t dy = ((int32_t)p->input[1] - s.step[1]) - (int32_t)prev->projections[k].input[1];
-                        if (dy == 0 || dy < -32 || dy > 32) { ok = 0; break; }
+                        const frame_identity_setup_t *st;
+                        if (prev_used[k] || dy == 0 || dy < -12 || dy > 12) { ok = 0; break; }
+                        st = &prev->setups[prev->runs[prev->projections[k].run].setup];
+                        if (run_then && memcmp(run_then, st, sizeof(*st))) { ok = 0; break; }
                         if (chosen < 0) chosen = k;
                         else if (memcmp(prev->projections[k].view, prev->projections[chosen].view, sizeof(p->view))) ok = 0;
                     }
-                    if (ok && chosen >= 0) p->match = chosen;
+                    if (ok && chosen >= 0) {
+                        p->match = chosen;
+                        prev_used[chosen] = 1;
+                    }
                 }
             }
+            free(prev_used);
         }
     }
     /* A point with no record in the frame before still has a place there: a

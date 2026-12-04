@@ -1488,10 +1488,56 @@ static void outgoing_corners(const frame_blend_t *b, frame_identity_polygon_t *q
  * The older packet keeps its texture coordinates and shading: it has no
  * newer sample to blend with. A rewritten texture or changed drawing state
  * cannot supply that look, so only the existing edge rule applies then. */
+/* Extrapolate an opaque battle polygon corner from prev into cur using its
+ * paired rigid MOTION_TURN run when the PS1 battle engine culled the vertex
+ * (off-screen or behind the near plane) in cur. */
+static int battle_ahead(const kept_t *at, const kept_t *from, const int32_t *run_fwd,
+                        int32_t proj, int32_t sw, int32_t sh, vertex_t *v, int *frustum) {
+    const frame_identity_projection_t *o;
+    const frame_identity_setup_t *so, *sp;
+    const motion_t *mo;
+    int32_t cur_run, view1[3];
+    double in[3], out[3];
+    unsigned x;
+    if (!at->valid || !from->valid || !at->motions || proj < 0 || (size_t)proj >= from->projection_count) return 0;
+    o = &from->projections[proj];
+    if (o->run >= from->run_count) return 0;
+    cur_run = run_fwd[o->run];
+    if (cur_run < 0 || (size_t)cur_run >= at->run_count) return 0;
+    mo = &at->motions[cur_run];
+    if (mo->kind != MOTION_TURN) return 0;
+    so = &from->setups[from->runs[o->run].setup];
+    sp = &at->setups[at->runs[cur_run].setup];
+    if (sp->shift != so->shift || sp->lm != so->lm || near_plane(o->view, so)) return 0;
+    for (x = 0; x < 3; ++x) in[x] = (double)o->input[x];
+    for (x = 0; x < 3; ++x)
+        out[x] = mo->m[1][x][0] * in[0] + mo->m[1][x][1] * in[1] + mo->m[1][x][2] * in[2];
+    for (x = 0; x < 3; ++x) {
+        double p = out[x] + mo->t[1][x];
+        if (p < -2147483000.0 || p > 2147483000.0) return 0;
+        view1[x] = (int32_t)(p >= 0 ? p + 0.5 : p - 0.5);
+    }
+    memset(v, 0, sizeof(*v));
+    memcpy(v->view[0], o->view, sizeof(v->view[0]));
+    memcpy(v->view[1], view1, sizeof(v->view[1]));
+    v->ofx[0] = so->ofx; v->ofy[0] = so->ofy; v->h[0] = so->h; v->sxy[0] = o->sxy;
+    v->ofx[1] = sp->ofx; v->ofy[1] = sp->ofy; v->h[1] = sp->h;
+    v->sxy[1] = frame_blend_project(view1, sp->ofx, sp->ofy, sp->h, sp->shift, sp->lm);
+    v->shift = sp->shift; v->lm = sp->lm;
+    v->run = -1;
+    if (near_plane(view1, sp) ||
+        low(v->sxy[1]) < 0 || low(v->sxy[1]) >= sw ||
+        high(v->sxy[1]) < 0 || high(v->sxy[1]) >= sh - 12)
+        *frustum = 1;
+    return 1;
+}
+
 static int leftovers(frame_blend_t *b, kept_t *cur) {
     kept_t *prev = kept_at(b, 1);
     size_t i, k;
     unsigned c, a;
+    int32_t *run_fwd[2] = {NULL, NULL};
+    int is_battle_cubic = b->cubic && (cur->tag & 0xffffu) == 3u;
     b->leftover_count = 0;
     if (!prev->valid || prev->number + 1 != cur->number || cur->reason == FRAME_BLEND_NO_HISTORY) return 1;
     if (!grow((void **)&b->continued, &b->continued_capacity, prev->polygon_count, sizeof(*b->continued))) return 0;
@@ -1506,10 +1552,25 @@ static int leftovers(frame_blend_t *b, kept_t *cur) {
     for (a = 0; a < 2; ++a) {
         const kept_t *at = kept_at(b, a), *from = kept_at(b, a + 1);
         if (!grow((void **)&b->forward[a], &b->forward_capacity[a], from->projection_count + 1, sizeof(*b->forward[a])) ||
-            !grow((void **)&b->ahead[a], &b->ahead_capacity[a], from->run_count + 1, sizeof(*b->ahead[a]))) return 0;
+            !grow((void **)&b->ahead[a], &b->ahead_capacity[a], from->run_count + 1, sizeof(*b->ahead[a]))) {
+            free(run_fwd[0]); free(run_fwd[1]);
+            return 0;
+        }
         for (k = 0; k < from->projection_count; ++k) b->forward[a][k] = -1;
         for (k = 0; k < from->run_count; ++k) b->ahead[a][k] = -1;
+        if (is_battle_cubic && from->run_count) {
+            run_fwd[a] = malloc(from->run_count * sizeof(*run_fwd[a]));
+            if (!run_fwd[a]) { free(run_fwd[0]); free(run_fwd[1]); return 0; }
+            for (k = 0; k < from->run_count; ++k) run_fwd[a][k] = -1;
+        }
         if (!at->valid || !from->valid || at->number != from->number + 1) continue;
+        if (run_fwd[a]) {
+            for (k = 0; k < at->run_count; ++k) {
+                int32_t pr = at->runs[k].previous;
+                if (pr >= 0 && (size_t)pr < from->run_count && run_fwd[a][pr] < 0)
+                    run_fwd[a][pr] = (int32_t)k;
+            }
+        }
         for (k = 0; k < at->projection_count; ++k) {
             const frame_identity_projection_t *p = &at->projections[k];
             int32_t o = p->previous;
@@ -1526,7 +1587,7 @@ static int leftovers(frame_blend_t *b, kept_t *cur) {
         int32_t x0 = INT32_MAX, x1 = INT32_MIN, y0 = INT32_MAX, y1 = INT32_MIN;
         vertex_t ahead[4];
         unsigned stepped = 0;
-        int world;
+        int world, battle_frustum = 0;
         leftover_t *l;
         if (b->continued[i] || !prev->coloured[i] || !drawn(&q)) continue;
         outgoing_corners(b, &q);
@@ -1541,8 +1602,24 @@ static int leftovers(frame_blend_t *b, kept_t *cur) {
             at = kept_at(b, q.age[c]);
             if ((p = b->forward[q.age[c]][q.projection[c]]) >= 0) {
                 /* The corner as the latest frame would link it. */
-                q.projection[c] = p; q.xy[c] = at->projections[p].sxy;
+                frame_identity_polygon_t probe = q;
+                vertex_t tv;
+                probe.projection[c] = p; probe.xy[c] = at->projections[p].sxy;
+                if (is_battle_cubic && !(q.opcode & 2) && run_fwd[q.age[c]] &&
+                    ends(b, &probe, c, &tv) != ENDS_OK &&
+                    battle_ahead(at, kept_at(b, q.age[c] + 1u), run_fwd[q.age[c]], q.projection[c],
+                                 b->screen[0], b->screen[1], &ahead[c], &battle_frustum)) {
+                    q.xy[c] = ahead[c].sxy[1];
+                    stepped |= 1u << c;
+                } else {
+                    q.projection[c] = p; q.xy[c] = at->projections[p].sxy;
+                }
             } else if (stepped_ahead(at, kept_at(b, q.age[c] + 1u), b->ahead[q.age[c]], q.projection[c], &ahead[c])) {
+                q.xy[c] = ahead[c].sxy[1];
+                stepped |= 1u << c;
+            } else if (is_battle_cubic && !(q.opcode & 2) && run_fwd[q.age[c]] &&
+                       battle_ahead(at, kept_at(b, q.age[c] + 1u), run_fwd[q.age[c]], q.projection[c],
+                                    b->screen[0], b->screen[1], &ahead[c], &battle_frustum)) {
                 q.xy[c] = ahead[c].sxy[1];
                 stepped |= 1u << c;
             } else break;
@@ -1551,14 +1628,18 @@ static int leftovers(frame_blend_t *b, kept_t *cur) {
         }
         if (c < q.corners) continue;
         {
-            int battle_edge = b->cubic && (cur->tag & 0xffffu) == 3u && !(q.opcode & 2) &&
-                              (x0 < 0 || y0 < 0 || x1 >= b->screen[0] || y1 >= b->screen[1]) &&
-                              (x1 - x0 < 640 && y1 - y0 < 480);
+            int battle_edge = is_battle_cubic && !(q.opcode & 2) &&
+                              (battle_frustum ||
+                               ((x0 < 0 || y0 < 0 || x1 >= b->screen[0] || y1 >= b->screen[1] - 12) &&
+                                (x1 - x0 < 960 && y1 - y0 < 720)));
             if (!world && !battle_edge &&
                 !(x1 < 0 || y1 < 0 || x0 >= b->screen[0] || y0 >= b->screen[1]) &&
                 !(stepped && (x0 < 0 || y0 < 0 || x1 >= b->screen[0] || y1 >= b->screen[1]))) continue;
             if (!grow((void **)&b->leftovers, &b->leftover_capacity, b->leftover_count + 1, sizeof(*b->leftovers)) ||
-                !grow((void **)&b->vertices, &b->vertex_capacity, b->vertex_count + q.corners, sizeof(*b->vertices))) return 0;
+                !grow((void **)&b->vertices, &b->vertex_capacity, b->vertex_count + q.corners, sizeof(*b->vertices))) {
+                free(run_fwd[0]); free(run_fwd[1]);
+                return 0;
+            }
             l = &b->leftovers[b->leftover_count];
             for (c = 0; c < q.corners; ++c) {
                 vertex_t *v = &b->vertices[b->vertex_count + c];
@@ -1574,6 +1655,7 @@ static int leftovers(frame_blend_t *b, kept_t *cur) {
         b->vertex_count += q.corners;
         ++b->leftover_count;
     }
+    free(run_fwd[0]); free(run_fwd[1]);
     b->info.leftovers = (uint32_t)b->leftover_count;
     return 1;
 }
@@ -1727,6 +1809,16 @@ static void battle_aux_plan(frame_blend_t *b, const kept_t *cur, const kept_t *p
         if ((q->opcode & 2) && !b->hidden[i]) {
             int qcx = 0, qcy = 0, qrad = 0, best_j = -1, second_d = 10000, best_d = 33;
             int ribbon_j = -1;
+            /* 15-bit direct-color framebuffer feedback quads (e.g. battle-entry
+             * radial zoom swirl strips, tpage depth >= 2) must NEVER be shifted
+             * individually by strip-shift/particle matching (that opens vertical
+             * barcode seams between adjacent feedback strips). Leave their
+             * geometry exact and route them to Component C optical-flow morphing. */
+            if ((q->opcode & 4) && cur->coloured[i] && (((cur->pages[i] >> 7) & 3u) >= 2u)) {
+                b->aux[i].kind = AUX_FX_FLASH;
+                b->aux[i].corners = (uint8_t)q->corners;
+                continue;
+            }
             for (c = 0; c < q->corners; ++c) { qcx += low(q->xy[c]); qcy += high(q->xy[c]); }
             qcx /= (int)q->corners; qcy /= (int)q->corners;
             for (c = 0; c < q->corners; ++c) {
@@ -1738,7 +1830,10 @@ static void battle_aux_plan(frame_blend_t *b, const kept_t *cur, const kept_t *p
                 int rcx = 0, rcy = 0, rrad = 0, d, shared = 0;
                 unsigned a2;
                 if (used[j] || r->opcode != q->opcode || r->corners != q->corners) continue;
-                if ((q->opcode & 4) && cur->coloured[i] && prev->coloured[j] && cur->pages[i] != prev->pages[j]) continue;
+                if ((q->opcode & 4) && cur->coloured[i] && prev->coloured[j]) {
+                    if (cur->pages[i] != prev->pages[j]) continue;
+                    if (!same_tex_uv_clut(cur->packets[i], prev->packets[j], q->opcode, q->corners)) continue;
+                }
                 /* Ribbon strip-shift check: 2 corners of q lie within 4px of 2 corners of r. */
                 if (q->corners == 4 && ribbon_j < 0) {
                     for (c = 0; c < 4; ++c)
@@ -1867,7 +1962,23 @@ int frame_blend_add(frame_blend_t *b, const frame_identity_frame_t *f) {
                 w->uses = keep.uses; w->fans = keep.fans; w->neighbour_count = keep.neighbour_count;
                 memcpy(w->neighbours, keep.neighbours, sizeof(w->neighbours));
             } else if (!w->pinned && (abs(low(w->sxy[0]) - low(v[c].sxy[0])) > 1 ||
-                                      abs(high(w->sxy[0]) - high(v[c].sxy[0])) > 1)) w->pinned = 1;
+                                      abs(high(w->sxy[0]) - high(v[c].sxy[0])) > 1)) {
+                if (b->cubic && cur->stepped) {
+                    /* On the world map, foreground cliffs and background terrain
+                     * often project onto the same integer pixel (x, y) while
+                     * moving at different depths. Give the second depth its own
+                     * vertex instead of pinning and freezing the terrain mesh! */
+                    if (!grow((void **)&b->vertices, &b->vertex_capacity, b->vertex_count + 1, sizeof(*b->vertices))) {
+                        cur->valid = 0; return 0;
+                    }
+                    b->corners[i][c] = (int32_t)b->vertex_count;
+                    b->vertices[b->vertex_count] = v[c];
+                    b->vertices[b->vertex_count].uses = 1;
+                    ++b->vertex_count;
+                } else {
+                    w->pinned = 1;
+                }
+            }
         }
         if (b->fan[i] < 4) {
             vertex_t *w = &b->vertices[b->corners[i][b->fan[i]]];
@@ -1882,24 +1993,30 @@ int frame_blend_add(frame_blend_t *b, const frame_identity_frame_t *f) {
     follow(b, cur);
     /* A polygon with corners held and corners that move far would stretch:
      * hold it whole, and with it every position of its surface it shares, until
-     * none is left. */
-    for (changed = 1; changed;) {
-        changed = 0;
-        for (i = 0; i < f->polygon_count; ++i) {
-            const frame_identity_polygon_t *q = &cur->polygons[i];
-            unsigned held = 0, far = 0;
-            if (b->corners[i][0] < 0 || b->hidden[i]) continue;
-            for (c = 0; c < q->corners; ++c) {
-                const vertex_t *w = &b->vertices[b->corners[i][c]];
-                if (w->pinned) ++held;
-                else if (abs(low(w->sxy[1]) - low(w->sxy[0])) > FRAME_BLEND_STRETCH ||
-                         abs(high(w->sxy[1]) - high(w->sxy[0])) > FRAME_BLEND_STRETCH) ++far;
+     * none is left. On the world map (cur->stepped in cubic mode), bound the
+     * spread to one hop so a single screen-edge vertex never freezes 500+
+     * connected terrain triangles across half the screen during camera turns. */
+    {
+        unsigned contagion_pass = 0;
+        for (changed = 1; changed;) {
+            changed = 0;
+            for (i = 0; i < f->polygon_count; ++i) {
+                const frame_identity_polygon_t *q = &cur->polygons[i];
+                unsigned held = 0, far = 0;
+                if (b->corners[i][0] < 0 || b->hidden[i]) continue;
+                for (c = 0; c < q->corners; ++c) {
+                    const vertex_t *w = &b->vertices[b->corners[i][c]];
+                    if (w->pinned) ++held;
+                    else if (abs(low(w->sxy[1]) - low(w->sxy[0])) > FRAME_BLEND_STRETCH ||
+                             abs(high(w->sxy[1]) - high(w->sxy[0])) > FRAME_BLEND_STRETCH) ++far;
+                }
+                if (!held || !far) continue;
+                for (c = 0; c < q->corners; ++c) b->vertices[b->corners[i][c]].pinned = 1;
+                changed = 1;
             }
-            if (!held || !far) continue;
-            for (c = 0; c < q->corners; ++c) b->vertices[b->corners[i][c]].pinned = 1;
-            changed = 1;
+            if (changed) follow(b, cur);
+            if (b->cubic && cur->stepped && ++contagion_pass >= 1) break;
         }
-        if (changed) follow(b, cur);
     }
     for (i = 0; i < f->polygon_count; ++i) {
         const frame_identity_polygon_t *q = &cur->polygons[i];
@@ -2083,9 +2200,15 @@ unsigned frame_blend_leftover(const frame_blend_t *b, unsigned index, uint32_t n
     n = 1 + corners * (1u + ((op & 4) ? 1u : 0u)) + ((op & 16) ? corners - 1 : 0);
     memcpy(words, l->words, sizeof(l->words));
     for (c = 0; c < corners; ++c) {
+        const vertex_t *v = &b->vertices[l->vertex[c]];
         int32_t view[3];
         if (c && (op & 16)) ++k;
-        words[k++] = xy[c] = place(b, &b->vertices[l->vertex[c]], num, den, view);
+        words[k++] = xy[c] = place(b, v, num, den, view);
+        if (l->facing) {
+            int64_t z = v->shift ? view[2] : asr(view[2], 12);
+            int64_t h = (int64_t)(between((int32_t)v->h[0], (int32_t)v->h[1], num, den) & 65535u);
+            if (h >= saturate(z, 0, 65535) * 2) return 0;
+        }
         if (op & 4) ++k;
     }
     if (l->facing && facing(xy) != l->facing) return 0;
