@@ -183,6 +183,34 @@ void frame_blend_screen(frame_blend_t *, int32_t width, int32_t height);
  * (for comparison); takes effect from the next frame added. */
 void frame_blend_straight(frame_blend_t *, int);
 
+/* Enable A+B+C enhanced blending: 4-point cubic SQUAD rotation splines,
+ * centripetal Catmull-Rom translation splines with overshoot clamping,
+ * angular-momentum unwrapping past 150 degrees, and battle 2D HUD / FX
+ * ribbon & particle tracking. Endpoints (alpha 0 and 1) remain bit-exact. */
+void frame_blend_cubic(frame_blend_t *, int on);
+
+/* Optional speculative lookahead frame (N+1) from the Shadow-CPU engine (A):
+ * supplies exact future tangents to SQUAD/Catmull-Rom splines for the active
+ * interval. Pass NULL to clear lookahead. */
+int frame_blend_lookahead(frame_blend_t *, const frame_identity_frame_t *future);
+
+/* Attach an optional external skeleton/secondary-motion provider (Component B)
+ * that refines or overrides bone transforms at sub-frame fractions. */
+typedef int (*frame_blend_bone_hook_t)(void *context, uint32_t run, uint8_t age,
+                                       uint32_t num, uint32_t den,
+                                       double m[3][3], double t[3]);
+void frame_blend_bone_hook(frame_blend_t *, frame_blend_bone_hook_t hook, void *context);
+
+/* Query the interpolated transform matrix (rotation/scale + translation in
+ * view units) of a transform run at alpha = num / den, for HD 3D model
+ * skinning. Returns 1 if the run has an active transform, 0 otherwise. */
+int frame_blend_bone_at(const frame_blend_t *, uint32_t run, uint8_t age,
+                        uint32_t num, uint32_t den, float m[3][3], float t[3]);
+
+/* Returns 1 if polygon serial is an unlinked/held battle FX polygon (magic,
+ * summon, CPU particle) suited for Vulkan's residual optical-flow layer (C). */
+int frame_blend_is_residual(const frame_blend_t *, uint64_t serial);
+
 /* SXY as the GTE gives it for a view-space position (MAC1-3) under a setup's
  * OFX, OFY, H, sf and lm. */
 uint32_t frame_blend_project(const int32_t view[3], int32_t ofx, int32_t ofy, uint32_t h, uint32_t shift, uint32_t lm);

@@ -1419,8 +1419,11 @@ void HdSceneTracker::cache_live_cluster(ClusterState &cluster, uint64_t tex_hash
     }
 
     if (replace_idx != SIZE_MAX) {
-        /* Preserve any extra VRAM texture hashes observed on previous frames. */
+        /* Preserve any extra VRAM texture hashes observed on previous frames,
+         * and keep the previous frame's bone array for 60/144fps HD slerp. */
         for (uint64_t h : cached_poses_[replace_idx].tex_hashes) pose.tex_hashes.insert(h);
+        if (cached_poses_[replace_idx].bones.size() == pose.bones.size())
+            pose.prev_bones = std::move(cached_poses_[replace_idx].bones);
         cached_poses_[replace_idx] = std::move(pose);
         cluster.cached_index = replace_idx;
     } else {
@@ -1861,6 +1864,39 @@ bool HdSceneTracker::should_flush_for_rect(int x, int y, int w, int h) const {
     return false;
 }
 
+namespace {
+/* Interpolate two GTE bone matrices smoothly via orthonormalized rotation
+ * blending + linear translation (with cut guard so teleporting actors never smear). */
+GteBoneMatrix blend_hd_bone(const GteBoneMatrix &a, const GteBoneMatrix &b, float alpha) {
+    GteBoneMatrix out{};
+    for (int i = 0; i < 3; ++i)
+        out.t[i] = a.t[i] + (b.t[i] - a.t[i]) * alpha;
+    /* Blend 3x3 columns and re-orthonormalize via Gram-Schmidt preserving scale. */
+    float sx[3], sy[3], sz[3];
+    for (int col = 0; col < 3; ++col) {
+        float la = std::sqrt(a.r[0][col]*a.r[0][col] + a.r[1][col]*a.r[1][col] + a.r[2][col]*a.r[2][col]);
+        float lb = std::sqrt(b.r[0][col]*b.r[0][col] + b.r[1][col]*b.r[1][col] + b.r[2][col]*b.r[2][col]);
+        float sc = la + (lb - la) * alpha;
+        float vx = a.r[0][col] + (b.r[0][col] - a.r[0][col]) * alpha;
+        float vy = a.r[1][col] + (b.r[1][col] - a.r[1][col]) * alpha;
+        float vz = a.r[2][col] + (b.r[2][col] - a.r[2][col]) * alpha;
+        float lv = std::sqrt(vx*vx + vy*vy + vz*vz);
+        if (lv > 1e-5f) {
+            float k = sc / lv;
+            sx[col] = vx * k; sy[col] = vy * k; sz[col] = vz * k;
+        } else {
+            sx[col] = b.r[0][col]; sy[col] = b.r[1][col]; sz[col] = b.r[2][col];
+        }
+    }
+    for (int col = 0; col < 3; ++col) {
+        out.r[0][col] = sx[col];
+        out.r[1][col] = sy[col];
+        out.r[2][col] = sz[col];
+    }
+    return out;
+}
+} // namespace
+
 std::vector<HdModelDrawCall> HdSceneTracker::take_pending_draws() {
     for (auto &c : clusters_) {
         if (c.pending_index != SIZE_MAX) {
@@ -1870,6 +1906,24 @@ std::vector<HdModelDrawCall> HdSceneTracker::take_pending_draws() {
     }
     std::vector<HdModelDrawCall> raw;
     raw.swap(pending_draws_);
+    /* Apply smooth-motion 60/144fps bone interpolation when drawing between game frames. */
+    if (smooth_alpha_ > 0.001f && smooth_alpha_ < 0.999f) {
+        for (auto &dc : raw) {
+            for (const auto &cp : cached_poses_) {
+                if (cp.model_id != dc.model_id || cp.prev_bones.size() != dc.bones.size() || dc.bones.empty())
+                    continue;
+                float dx = dc.bones[0].t[0] - cp.prev_bones[0].t[0];
+                float dy = dc.bones[0].t[1] - cp.prev_bones[0].t[1];
+                float dz = dc.bones[0].t[2] - cp.prev_bones[0].t[2];
+                float depth = std::max(64.0f, std::max(dc.bones[0].t[2], cp.prev_bones[0].t[2]));
+                if (std::sqrt(dx*dx + dy*dy + dz*dz) < depth * 0.30f) {
+                    for (size_t bi = 0; bi < dc.bones.size(); ++bi)
+                        dc.bones[bi] = blend_hd_bone(cp.prev_bones[bi], dc.bones[bi], smooth_alpha_);
+                }
+                break;
+            }
+        }
+    }
     for (const auto &dc : raw) {
         auto &mx = frame_max_sup_by_id_[dc.model_id];
         if (dc.suppressed_triangles > mx) mx = dc.suppressed_triangles;

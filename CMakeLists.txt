@@ -119,9 +119,11 @@ target_link_libraries(ff8 PRIVATE ff8_disc_id)
 include(cmake/native_module_abi.cmake)
 lh_native_module_abi_id(LH_MODULE_ABI_ID "${CMAKE_SOURCE_DIR}" "${FF8_STATS}")
 target_sources(ff8 PRIVATE backends/host/native_modules.c backends/host/frame_identity_host.c runtime/frame_record.c
-  backends/host/frame_present_host.c runtime/frame_present.c runtime/frame_blend.c runtime/frame_layer.c)
+  backends/host/frame_present_host.c runtime/frame_present.c runtime/frame_blend.c runtime/frame_layer.c
+  runtime/frame_lookahead.c runtime/frame_skeleton.c)
 set_source_files_properties(backends/host/frame_identity_host.c runtime/frame_record.c backends/host/frame_present_host.c
-  runtime/frame_present.c runtime/frame_blend.c runtime/frame_layer.c PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Wpedantic")
+  runtime/frame_present.c runtime/frame_blend.c runtime/frame_layer.c runtime/frame_lookahead.c runtime/frame_skeleton.c
+  PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Wpedantic")
 option(FF8_FRAME_IDENTITY_LINKED "Developer: let frame identity observe recompiled code linked into the host (one more call per projection)" OFF)
 if(FF8_FRAME_IDENTITY_LINKED AND NOT FF8_PLAYER)
   # Linked code then calls these through the binding modules get in lh_api.
@@ -420,7 +422,7 @@ if(FF8_VULKAN)
   target_link_libraries(ff8_vulkan PRIVATE ZLIB::ZLIB)
   # CRT & HD model presentation shaders: glslc builds them from source; the committed
   # prebuilt includes are the fallback and must match (tests/native/cases/test_host_crt.cpp).
-  set(CRT_SHADERS crt_fullscreen.vert crt_lines.frag crt_beam.frag crt_glow.frag crt_final.frag osd.frag hd_model.vert hd_model.frag)
+  set(CRT_SHADERS crt_fullscreen.vert crt_lines.frag crt_beam.frag crt_glow.frag crt_final.frag osd.frag hd_model.vert hd_model.frag fx_flow.frag fx_morph.frag)
   find_program(GLSLC glslc)
   if(GLSLC)
     set(CRT_SHADER_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")

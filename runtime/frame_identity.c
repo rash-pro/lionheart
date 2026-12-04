@@ -49,11 +49,25 @@ static struct {
     struct shape *shapes;
     struct vote *votes;
     int32_t *point_next;
-    size_t shape_capacity, vote_capacity, point_capacity;
-    table_t points;
+    int32_t *sea_next;
+    size_t shape_capacity, vote_capacity, point_capacity, sea_capacity;
+    table_t points, sea_points;
     int32_t step[3];
     uint32_t step_votes;
 } s;
+
+/* Shadow lookahead redirect: isolated from live frame_identity state. */
+static const cpu_t *shadow_target;
+static void (*shadow_rtps)(cpu_t *, unsigned, int);
+static void (*shadow_rtpt)(cpu_t *, unsigned, int);
+
+void frame_identity_set_shadow(const cpu_t *target,
+                               void (*on_rtps)(cpu_t *, unsigned, int),
+                               void (*on_rtpt)(cpu_t *, unsigned, int)) {
+    shadow_target = target;
+    shadow_rtps = on_rtps;
+    shadow_rtpt = on_rtpt;
+}
 
 static void display_start(void *context, uint32_t start);
 static void vblank(void *context);
@@ -163,7 +177,8 @@ void frame_identity_reset(void) {
 
 void frame_identity_stop(void) {
     if (s.gpu) gpu_observe(s.gpu, NULL, NULL);
-    free(s.shapes); free(s.votes); free(s.point_next); free(s.points.keys); free(s.points.heads);
+    free(s.shapes); free(s.votes); free(s.point_next); free(s.sea_next);
+    free(s.points.keys); free(s.points.heads); free(s.sea_points.keys); free(s.sea_points.heads);
     segment_free(&s.segments[0]);
     segment_free(&s.segments[1]);
     memset(&s, 0, sizeof(s));
@@ -220,12 +235,14 @@ static void record(cpu_t *c, unsigned v, unsigned shift, int lm, uint32_t sxy, u
 }
 
 void frame_identity_rtps(cpu_t *c, unsigned shift, int lm) {
+    if (c == shadow_target && shadow_rtps) { shadow_rtps(c, shift, lm); return; }
     gte_rtps(c, shift, lm);
     if (s.running) record(c, 0, shift, lm, c->gte_data[14], c->gte_data[19]);
 }
 
 void frame_identity_rtpt(cpu_t *c, unsigned shift, int lm) {
     unsigned i;
+    if (c == shadow_target && shadow_rtpt) { shadow_rtpt(c, shift, lm); return; }
     gte_rtpt(c, shift, lm);
     /* The FIFOs hold the three results in order once RTPT is done. */
     if (s.running) for (i = 0; i < 3; ++i) record(c, i, shift, lm, c->gte_data[12 + i], c->gte_data[17 + i]);
@@ -400,6 +417,56 @@ static int pair_runs(segment_t *cur, const segment_t *prev) {
         for (x = 0; x < r->count; ++x)
             cur->projections[r->first + x].match = (int32_t)(prev->runs[match].first + x);
     }
+    /* Second pass for repeated runs (identical enemies, single-vertex joint
+     * bones in a skeleton): when a repeated run is bracketed on both sides by
+     * already-paired neighbor runs whose previous-frame counterparts preserve
+     * draw order, pair unclaimed matching runs 1-to-1 within that bracket. */
+    if (cur->run_count >= 3 && prev->run_count >= 3) {
+        uint8_t *claimed = calloc(prev->run_count, 1);
+        if (!claimed) { free(a); free(b); return 0; }
+        for (i = 0; i < cur->run_count; ++i)
+            if (cur->runs[i].match >= 0 && (size_t)cur->runs[i].match < prev->run_count)
+                claimed[cur->runs[i].match] = 1;
+        for (i = 1; i + 1 < cur->run_count; ++i) {
+            frame_identity_run_t *r = &cur->runs[i];
+            int32_t left_i = -1, right_i = -1, left_p = -1, right_p = -1;
+            size_t j, na, nb, x, cur_in = 0, prev_in = 0, rank = 0;
+            int32_t cand = -1;
+            if (r->match >= 0 || !r->repeats) continue;
+            for (j = i; j-- > 0 && i - j <= 4;)
+                if (cur->runs[j].match >= 0) { left_i = (int32_t)j; left_p = cur->runs[j].match; break; }
+            for (j = i + 1; j < cur->run_count && j - i <= 4; ++j)
+                if (cur->runs[j].match >= 0) { right_i = (int32_t)j; right_p = cur->runs[j].match; break; }
+            if (left_i < 0 || right_i < 0 || left_p >= right_p) continue;
+            if ((right_p - left_p) > (right_i - left_i) + 4) continue;
+            nb = equals(cur, cur, r, b, capacity);
+            na = equals(prev, cur, r, a, capacity);
+            for (x = 0; x < nb; ++x)
+                if (b[x] > left_i && b[x] < right_i && cur->runs[b[x]].match < 0) {
+                    if (b[x] == (int32_t)i) rank = cur_in;
+                    ++cur_in;
+                }
+            for (x = 0; x < na; ++x)
+                if (a[x] > left_p && a[x] < right_p && !claimed[a[x]]) {
+                    if (prev_in == rank) cand = a[x];
+                    ++prev_in;
+                }
+            if (cur_in > 0 && cur_in == prev_in && cand >= 0) {
+                const frame_identity_projection_t *mine = &cur->projections[r->first];
+                const frame_identity_projection_t *theirs = &prev->projections[prev->runs[cand].first];
+                int dx = low(theirs->sxy) - low(mine->sxy), dy = high(theirs->sxy) - high(mine->sxy);
+                double guard = (double)s.config.repeat_pixels * 8.0;
+                if (guard < 64.0) guard = 64.0;
+                if ((double)dx * dx + (double)dy * dy <= guard * guard) {
+                    r->match = cand;
+                    claimed[cand] = 1;
+                    for (x = 0; x < r->count; ++x)
+                        cur->projections[r->first + x].match = (int32_t)(prev->runs[cand].first + x);
+                }
+            }
+        }
+        free(claimed);
+    }
     free(a); free(b);
     return 1;
 }
@@ -433,6 +500,15 @@ static uint64_t point_key(const int16_t *input, const int32_t *step) {
         key |= (uint64_t)(uint16_t)x << (16 * k);
     }
     return key;
+}
+
+/* Horizontal (x, z) key for animated sea vertices whose vertical y bobs while
+ * (x, z) follows the camera step. */
+static uint64_t sea_key(const int16_t *input, const int32_t *step) {
+    int32_t x = input[0] - (step ? step[0] : 0);
+    int32_t z = input[2] - (step ? step[2] : 0);
+    if (x < -32768 || x > 32767 || z < -32768 || z > 32767) return UINT64_C(1) << 63;
+    return (uint64_t)(uint16_t)x | ((uint64_t)(uint16_t)z << 16);
 }
 
 /* What the GTE gives for a point under a setup: its view-space position
@@ -568,6 +644,51 @@ static int pair_points(segment_t *cur, const segment_t *prev) {
             for (k = next[first]; k >= 0 && ok; k = next[k])
                 if (memcmp(prev->projections[k].view, prev->projections[first].view, sizeof(p->view))) ok = 0;
             if (ok) p->match = first;
+        }
+    }
+    /* Secondary sea-wave pass: animated ocean vertices move by step in (x, z)
+     * while bobbing slightly in y (0 < |dy| <= 32). Only pair when there is a
+     * single consistent (x, z) place in the previous frame so static terrain
+     * and cliffs with stacked y values are never confused. */
+    {
+        size_t missing = 0;
+        for (run = 0; run < cur->run_count; ++run) {
+            const frame_identity_run_t *r = &cur->runs[run];
+            if (r->match >= 0 || !zero_translation(cur, (uint32_t)run)) continue;
+            for (i = r->first; i < (size_t)r->first + r->count; ++i)
+                if (cur->projections[i].match < 0) ++missing;
+        }
+        if (missing) {
+            table_t *sea = &s.sea_points;
+            int32_t *sea_next;
+            if (!grow((void **)&s.sea_next, &s.sea_capacity, prev->projection_count, sizeof(*s.sea_next)) ||
+                !table_reset(sea, prev->projection_count)) return 0;
+            sea_next = s.sea_next;
+            for (i = prev->projection_count; i-- > 0;)
+                if (prev->projections[i].run < prev->run_count && zero_translation(prev, prev->projections[i].run))
+                    table_chain(sea, sea_key(prev->projections[i].input, NULL), (int32_t)i, sea_next);
+            for (run = 0; run < cur->run_count; ++run) {
+                const frame_identity_run_t *r = &cur->runs[run];
+                if (r->match >= 0 || !zero_translation(cur, (uint32_t)run)) continue;
+                for (i = r->first; i < (size_t)r->first + r->count; ++i) {
+                    frame_identity_projection_t *p = &cur->projections[i];
+                    uint64_t sk;
+                    int32_t first, k, chosen = -1;
+                    int ok = 1;
+                    if (p->match >= 0) continue;
+                    sk = sea_key(p->input, s.step);
+                    if (sk >> 63) continue;
+                    first = table_get(sea, sk);
+                    if (first < 0) continue;
+                    for (k = first; k >= 0 && ok; k = sea_next[k]) {
+                        int32_t dy = ((int32_t)p->input[1] - s.step[1]) - (int32_t)prev->projections[k].input[1];
+                        if (dy == 0 || dy < -32 || dy > 32) { ok = 0; break; }
+                        if (chosen < 0) chosen = k;
+                        else if (memcmp(prev->projections[k].view, prev->projections[chosen].view, sizeof(p->view))) ok = 0;
+                    }
+                    if (ok && chosen >= 0) p->match = chosen;
+                }
+            }
         }
     }
     /* A point with no record in the frame before still has a place there: a

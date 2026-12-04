@@ -438,6 +438,7 @@ static uint64_t smooth_pictures;
 static cpu_t *smooth_cpu;
 static void smooth_present(cpu_t *c) {
     int whole = host_input_fast() || boosters.speed_boost || (fast && !headless_run);
+    if (!whole) host_frame_present_speculate(c);
 #ifdef FF8_VULKAN
     if (host_display_smoothing()) {
         if (c != smooth_cpu) { smooth_cpu = c; host_display_park(1); host_display_smooth(smooth_draw, c); host_display_park(0); }

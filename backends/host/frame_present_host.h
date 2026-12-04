@@ -28,6 +28,10 @@ void host_frame_present_take(void);
 /* A state was restored, or the guest's GPU otherwise changed under the
  * presenter: start over from it. */
 void host_frame_present_restored(cpu_t *c);
+/* Speculative Shadow-CPU lookahead (Component A): when in battle (mode 3) at
+ * a safe VBlank right after a game frame ended, speculates N+1 read-only to
+ * supply future SQUAD tangents and exact upcoming interval with zero lag. */
+void host_frame_present_speculate(const cpu_t *c);
 /* Unbinds and frees; prints a summary on stderr when report is set. */
 void host_frame_present_stop(int report);
 #endif

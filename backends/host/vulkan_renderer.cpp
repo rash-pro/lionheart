@@ -138,6 +138,37 @@ struct Backend {
     // taken back from the GPU (fresh()).
     bool between=false;
     bool hd_frame_ended=false;
+    // Component C: Segmented Residual FX optical-flow morphing (battle magic/summons/CPU FX).
+    ImageHandle fx_prev, fx_cur, fx_flow, fx_out;
+    float fx_alpha=1.0f;
+    bool fx_has_residual=false;
+    bool fx_in_residual=false;
+    struct FxRect { float x0, y0, x1, y1; };
+    std::vector<FxRect> fx_rects;
+    void add_fx_rect(float x0,float y0,float x1,float y1) {
+        x0=std::clamp(x0,0.0f,1.0f); y0=std::clamp(y0,0.0f,1.0f);
+        x1=std::clamp(x1,0.0f,1.0f); y1=std::clamp(y1,0.0f,1.0f);
+        if (x1<=x0 || y1<=y0) return;
+        const float pad=0.02f;
+        for (auto &r:fx_rects) {
+            if (x0<=r.x1+pad && x1>=r.x0-pad && y0<=r.y1+pad && y1>=r.y0-pad) {
+                r.x0=std::min(r.x0,x0); r.y0=std::min(r.y0,y0);
+                r.x1=std::max(r.x1,x1); r.y1=std::max(r.y1,y1);
+                return;
+            }
+        }
+        if (fx_rects.size()<6) { fx_rects.push_back({x0,y0,x1,y1}); return; }
+        // Merge into the nearest existing rect to stay within the 6-rect push-constant cap.
+        size_t best=0; float best_cost=1e9f;
+        for (size_t i=0;i<fx_rects.size();++i) {
+            float nx0=std::min(fx_rects[i].x0,x0), ny0=std::min(fx_rects[i].y0,y0);
+            float nx1=std::max(fx_rects[i].x1,x1), ny1=std::max(fx_rects[i].y1,y1);
+            float cost=(nx1-nx0)*(ny1-ny0)-(fx_rects[i].x1-fx_rects[i].x0)*(fx_rects[i].y1-fx_rects[i].y0);
+            if (cost<best_cost) { best_cost=cost; best=i; }
+        }
+        fx_rects[best].x0=std::min(fx_rects[best].x0,x0); fx_rects[best].y0=std::min(fx_rects[best].y0,y0);
+        fx_rects[best].x1=std::max(fx_rects[best].x1,x1); fx_rects[best].y1=std::max(fx_rects[best].y1,y1);
+    }
     // VRAM in blocks of 16x16 pixels: a palette next to the picture must not
     // share a block with it.
     struct Blocks {
@@ -973,6 +1004,15 @@ extern "C" void __wrap_gpu_raster_triangle(gpu_raster_t *s,gpu_vertex_t a,gpu_ve
     bool precise_draw=false;
 #endif
     CpuTimer timer;
+    if (backend->fx_in_residual && s->display_w>0 && s->display_h>0) {
+        int minx=std::min({a.x,b.x,c.x}), maxx=std::max({a.x,b.x,c.x});
+        int miny=std::min({a.y,b.y,c.y}), maxy=std::max({a.y,b.y,c.y});
+        if (maxx-minx<1024 && maxy-miny<512) {
+            float inv_w=1.0f/float(s->display_w), inv_h=1.0f/float(s->display_h);
+            backend->add_fx_rect(float(minx-s->display_x)*inv_w, float(miny-s->display_y)*inv_h,
+                                 float(maxx-s->display_x+1)*inv_w, float(maxy-s->display_y+1)*inv_h);
+        }
+    }
     unsigned u0=unsigned(std::min({a.u,b.u,c.u})), u1=unsigned(std::max({a.u,b.u,c.u}));
     unsigned v0=unsigned(std::min({a.v,b.v,c.v})), v1=unsigned(std::max({a.v,b.v,c.v}));
     if (backend->effect_texture(s,p,u0,v0,u1-u0,v1-v0)) {
@@ -1212,6 +1252,7 @@ extern "C" void __wrap_gpu_raster_copy(gpu_raster_t *s,int sx,int sy,int dx,int 
     if (effect || !(s->mask&2)) backend->effect(unsigned(dx),unsigned(dy),unsigned(w),unsigned(h),effect);
     if (!backend->failed && native) for (int row=0;row<h;++row) backend->mark(unsigned(dx),unsigned(dy+row),unsigned(w));
 }
+namespace { void fx_apply_residual_morph(Backend &b); }
 extern "C" int host_gpu_scanout(gpu_t *g) try {
     if (!backend || backend->failed || backend->raster!=gpu_raster_state(g)) return 0;
     CpuTimer timer;
@@ -1230,7 +1271,8 @@ extern "C" int host_gpu_scanout(gpu_t *g) try {
     target=backend->renderer->host_scanout({unsigned(x),unsigned(y),unsigned(std::max(nw,1)),unsigned(std::max(nh,1))},
         depth!=0,options.true_color,enabled && nw && nh,target);
     backend->image=target;
-    backend->output_width=target->get_width(); backend->output_height=target->get_height();
+    fx_apply_residual_morph(*backend);
+    backend->output_width=backend->image->get_width(); backend->output_height=backend->image->get_height();
     ++backend->scanout_revision;
     return 1;
 } catch (const std::exception &e) { degrade("host_gpu_scanout",e.what()); return 0; }
@@ -1434,6 +1476,12 @@ const uint32_t crt_final_frag[]=
 const uint32_t osd_frag[]=
 #include "osd.frag.inc"
 ;
+const uint32_t fx_flow_frag[]=
+#include "fx_flow.frag.inc"
+;
+const uint32_t fx_morph_frag[]=
+#include "fx_morph.frag.inc"
+;
 void ensure_image(Device &device,ImageHandle &image,unsigned w,unsigned h,VkFormat format,VkImageUsageFlags usage) {
     if (image && image->get_width()==w && image->get_height()==h && image->get_format()==format) return;
 #ifdef FF8_GUI
@@ -1494,6 +1542,55 @@ void run_pass(CommandBuffer &cmd,Image &target,Program &prog,std::initializer_li
         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
         for_transfer ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
         for_transfer ? VK_ACCESS_TRANSFER_READ_BIT : VK_ACCESS_SHADER_READ_BIT);
+}
+void fx_apply_residual_morph(Backend &b) {
+    if (!b.image || !b.checkpoints) return;
+    unsigned w=b.image->get_width(), h=b.image->get_height();
+    if (w<8 || h<8) return;
+    const VkImageUsageFlags copy_sampled=VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    auto &cmd=*b.renderer->command_buffer_hack_fixme();
+    if (b.fx_alpha>=0.999f) {
+        if (!b.fx_has_residual) return;
+        std::swap(b.fx_prev,b.fx_cur);
+        ensure_image(*b.device,b.fx_cur,w,h,b.image->get_format(),copy_sampled);
+        cmd.image_barrier(*b.fx_cur,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,0,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
+        cmd.copy_image(*b.fx_cur,*b.image);
+        cmd.image_barrier(*b.fx_cur,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT);
+        return;
+    }
+    if (!b.fx_has_residual || b.fx_alpha<=0.001f || b.fx_rects.empty() || !b.fx_prev || !b.fx_cur) return;
+    if (b.fx_prev->get_width()!=w || b.fx_prev->get_height()!=h ||
+        b.fx_cur->get_width()!=w || b.fx_cur->get_height()!=h) return;
+    unsigned fw=std::max(16u,w/4), fh=std::max(16u,h/4);
+    const VkImageUsageFlags flow_usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT;
+    const VkImageUsageFlags out_usage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_SAMPLED_BIT;
+    ensure_image(*b.device,b.fx_flow,fw,fh,VK_FORMAT_R16G16B16A16_SFLOAT,flow_usage);
+    ensure_image(*b.device,b.fx_out,w,h,b.image->get_format(),out_usage);
+    float flow_push[4]={1.0f/float(fw),1.0f/float(fh),0.06f,0.06f};
+    run_pass(cmd,*b.fx_flow,program(*b.device,fx_flow_frag),
+             {&b.fx_prev->get_view(),&b.fx_cur->get_view()},flow_push,sizeof(flow_push),false);
+    cmd.image_barrier(*b.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT);
+    struct { float alpha, inv_w, inv_h, rect_count; float rects[6][4]; } morph_push={};
+    morph_push.alpha=b.fx_alpha;
+    morph_push.inv_w=1.0f/float(w);
+    morph_push.inv_h=1.0f/float(h);
+    morph_push.rect_count=float(std::min<size_t>(b.fx_rects.size(),6));
+    for (size_t i=0;i<b.fx_rects.size() && i<6;++i) {
+        morph_push.rects[i][0]=b.fx_rects[i].x0; morph_push.rects[i][1]=b.fx_rects[i].y0;
+        morph_push.rects[i][2]=b.fx_rects[i].x1; morph_push.rects[i][3]=b.fx_rects[i].y1;
+    }
+    run_pass(cmd,*b.fx_out,program(*b.device,fx_morph_frag),
+             {&b.image->get_view(),&b.fx_prev->get_view(),&b.fx_cur->get_view(),&b.fx_flow->get_view()},
+             &morph_push,sizeof(morph_push),true);
+    cmd.image_barrier(*b.image,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,0,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_READ_BIT);
+    b.image=b.fx_out;
 }
 // The final pass encodes sRGB itself, so it renders through a UNORM format of
 // the same texel size; vkCmdCopyImage copies the bits into an sRGB swapchain.
@@ -2036,4 +2133,20 @@ extern "C" void host_gpu_between(int on) {
     backend->read=backend->reading;
     backend->reading.clear();
     backend->between=on!=0;
+}
+extern "C" void host_gpu_fx_phase(float alpha,int has_residual,int end_of_draw) {
+    if (!backend) return;
+    if (!end_of_draw) {
+        backend->fx_alpha=alpha;
+        backend->fx_has_residual=has_residual!=0;
+        backend->fx_in_residual=false;
+        backend->fx_rects.clear();
+        hd_scene.set_smooth_alpha(alpha);
+    } else {
+        backend->fx_in_residual=false;
+    }
+}
+extern "C" void host_gpu_fx_residual(int is_residual) {
+    if (!backend) return;
+    backend->fx_in_residual=is_residual!=0;
 }

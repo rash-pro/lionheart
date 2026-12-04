@@ -63,6 +63,11 @@ void host_gpu_checkpoint(gpu_t *, int restore);
  * natively, feedback textures) as the picture before did, taking VRAM back
  * from the GPU first where it reads elsewhere. */
 void host_gpu_between(int on);
+/* Smooth motion A+B+C: informs Vulkan of the active sub-frame alpha in [0, 1],
+ * whether the frame has residual unlinked battle FX for optical-flow morphing,
+ * and tags each residual FX polygon packet during replay. */
+void host_gpu_fx_phase(float alpha, int has_residual, int end_of_draw);
+void host_gpu_fx_residual(int is_residual);
 void host_gpu_presentation(int scale_mode, int linear);
 const char *host_gpu_scaled_frames(void);
 /* CRT presets (P): 0 off, 1 pvm, 2 tv, 3 arcade; changeable at runtime. */

@@ -1,8 +1,11 @@
 #include "frame_present_host.h"
 #include "frame_identity_host.h"
 #include "frame_identity.h"
+#include "frame_lookahead.h"
 #include "frame_present.h"
 #include "frame_record.h"
+#include "frame_skeleton.h"
+#include "ff8_ram_layout.h"
 #include "hw.h"
 #ifdef FF8_PGXP
 #include "pgxp.h"
@@ -18,7 +21,10 @@
 
 /* What the guest hands the presenter, in order, when another thread draws
  * (host_frame_present_queue): a tag byte, the payload's length, the payload. */
-enum { EVENT_GP0, EVENT_GP1, EVENT_READ, EVENT_VBLANK, EVENT_COMMAND, EVENT_CORNERS, EVENT_FRAME, EVENT_SYNC };
+enum {
+    EVENT_GP0, EVENT_GP1, EVENT_READ, EVENT_VBLANK, EVENT_COMMAND, EVENT_CORNERS,
+    EVENT_FRAME, EVENT_SYNC, EVENT_LOOKAHEAD, EVENT_TELEMETRY
+};
 
 typedef struct {
     uint8_t *data;
@@ -28,15 +34,20 @@ typedef struct {
 
 static struct {
     frame_present_t *present;
+    frame_lookahead_t *lookahead;
     gpu_t *guest;
+    const cpu_t *guest_cpu;
+    uint64_t last_frame_number;
+    uint64_t speculated_frame;
+    uint32_t last_tag;
     int running, queued;
     int precision;           /* PGXP's corners are taken for the presenter */
     /* The queue: the guest thread appends to incoming; the drawing thread
      * takes it whole and works through it outside the lock. */
     SDL_mutex *lock;
     buffer_t incoming, working;
-    frame_record_bytes_t frame;
-    frame_record_frame_t parsed;
+    frame_record_bytes_t frame, lookahead_bytes;
+    frame_record_frame_t parsed, lookahead_parsed;
     void (*rebind)(gpu_t *);
 } h;
 
@@ -110,9 +121,40 @@ static void command(void *context, const uint32_t *packet, unsigned count, uint6
 #endif
 }
 
+static uint16_t read_u16_le(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static void capture_battle_telemetry(const cpu_t *c, frame_battle_telemetry_t *t) {
+    unsigned i;
+    memset(t, 0, sizeof(*t));
+    if (!c) return;
+    t->mode = read_u16_le(c->ram + FF8_MODE);
+    if (t->mode != 3u) return;
+    for (i = 0; i < 3; ++i) {
+        uint32_t off = i * FF8_BATTLE_SLOT_STRIDE;
+        uint16_t max_hp = read_u16_le(c->ram + FF8_BATTLE_MAX_HP + off);
+        t->party_hp[i] = read_u16_le(c->ram + FF8_BATTLE_CUR_HP + off);
+        t->party_atb[i] = read_u16_le(c->ram + FF8_BATTLE_ATB + off);
+        if (max_hp > 0) ++t->active_party;
+    }
+    for (i = 3; i < 7; ++i) {
+        uint32_t off = i * FF8_BATTLE_SLOT_STRIDE;
+        if (read_u16_le(c->ram + FF8_BATTLE_MAX_HP + off) > 0 &&
+            read_u16_le(c->ram + FF8_BATTLE_CUR_HP + off) > 0)
+            ++t->active_enemies;
+    }
+}
+
 static void sink(void *context, const frame_identity_frame_t *f) {
     int x, y, w, hh, rgb24, enabled;
+    frame_battle_telemetry_t tel;
     (void)context;
+    h.last_frame_number = f->number;
+    h.last_tag = f->tag;
+    capture_battle_telemetry(h.guest_cpu, &tel);
+    if (h.queued) event(EVENT_TELEMETRY, &tel, sizeof(tel), NULL, 0);
+    else frame_present_telemetry(h.present, &tel);
     gpu_display(h.guest, &x, &y, &w, &hh, &rgb24, &enabled);
     if (h.queued) {
         int32_t size[2];
@@ -128,6 +170,14 @@ static void sink(void *context, const frame_identity_frame_t *f) {
 static void keep(void *context) { (void)context; host_gpu_checkpoint(frame_present_gpu(h.present), 0); }
 static void put_back(void *context) { (void)context; host_gpu_checkpoint(frame_present_gpu(h.present), 1); }
 static void between(void *context, int on) { (void)context; host_gpu_between(on); }
+static void fx_phase(void *context, float alpha, int has_residual, int end_of_draw) {
+    (void)context;
+    host_gpu_fx_phase(alpha, has_residual, end_of_draw);
+}
+static void fx_residual(void *context, int is_residual) {
+    (void)context;
+    host_gpu_fx_residual(is_residual);
+}
 #endif
 
 /* The guest's GPU as it stands, handed to the presenter: directly, or as a
@@ -143,6 +193,8 @@ static void sync_with(gpu_t *guest) {
 
 static void attach(cpu_t *c) {
     h.guest = c->hw->gpu;
+    h.guest_cpu = c;
+    if (h.lookahead) frame_lookahead_invalidate(h.lookahead);
     gpu_tap(h.guest, &tap, NULL);
     frame_identity_rebind(h.guest);
     sync_with(h.guest);
@@ -158,7 +210,9 @@ int host_frame_present_start(cpu_t *c, int fractions, int precision) {
     }
     if (!(h.lock = SDL_CreateMutex())) return 0;
     if (!(h.present = frame_present_create())) { SDL_DestroyMutex(h.lock); h.lock = NULL; return 0; }
+    h.lookahead = frame_lookahead_create();
     frame_present_fractions(h.present, fractions);
+    frame_present_enhanced(h.present, 1);
 #ifdef FF8_PGXP
     h.precision = fractions ? precision : 0;
 #else
@@ -169,12 +223,15 @@ int host_frame_present_start(cpu_t *c, int fractions, int precision) {
     {
         frame_present_renderer_t renderer = {keep, put_back, between, NULL};
         frame_present_renderer(h.present, &renderer);
+        frame_present_fx_callback(h.present, fx_phase, NULL);
+        frame_present_residual_callback(h.present, fx_residual, NULL);
         host_gpu_checkpoints(1);
     }
 #endif
     memset(&config, 0, sizeof(config));
     config.sink = sink; config.classify = host_frame_identity_classify; config.command = command;
     if (!frame_identity_start(c->hw->gpu, &config)) {
+        frame_lookahead_destroy(h.lookahead);
         frame_present_destroy(h.present); SDL_DestroyMutex(h.lock); memset(&h, 0, sizeof(h));
         return 0;
     }
@@ -260,6 +317,24 @@ static void drain(void) {
                 frame_present_frame(h.present, &h.parsed.frame, wh[0], wh[1]);
             break;
         }
+        case EVENT_TELEMETRY: {
+            frame_battle_telemetry_t tel;
+            if (size == sizeof(tel)) {
+                memcpy(&tel, p, sizeof(tel));
+                frame_present_telemetry(h.present, &tel);
+            }
+            break;
+        }
+        case EVENT_LOOKAHEAD: {
+            uint64_t interval;
+            if (size >= sizeof(interval)) {
+                memcpy(&interval, p, sizeof(interval));
+                if (size > sizeof(interval) &&
+                    frame_record_parse(&h.lookahead_parsed, p + sizeof(interval), size - sizeof(interval)))
+                    frame_present_lookahead(h.present, &h.lookahead_parsed.frame, interval);
+            }
+            break;
+        }
         case EVENT_SYNC: {
             uint64_t polygon;
             gpu_t *copy;
@@ -287,6 +362,30 @@ gpu_t *host_frame_present_draw(cpu_t *c, double since, int whole) {
     return frame_present_gpu(h.present);
 }
 
+void host_frame_present_speculate(const cpu_t *c) {
+    const frame_identity_frame_t *fut;
+    uint64_t interval;
+    if (!h.running || !h.lookahead || !c) return;
+    /* Run speculative lookahead once per battle game frame (mode 3). */
+    if ((h.last_tag & 0xffffu) != 3u) return;
+    if (h.speculated_frame == h.last_frame_number || !h.last_frame_number) return;
+    h.speculated_frame = h.last_frame_number;
+    if (!frame_lookahead_speculate(h.lookahead, c, h.last_frame_number + 1, h.last_tag, 6, 3000000u))
+        return;
+    fut = frame_lookahead_frame(h.lookahead);
+    interval = frame_lookahead_interval(h.lookahead);
+    if (!fut) return;
+    if (h.queued) {
+        h.lookahead_bytes.size = 0;
+        frame_record_serialize(&h.lookahead_bytes, fut);
+        if (!h.lookahead_bytes.failed && h.lookahead_bytes.size > 4)
+            event(EVENT_LOOKAHEAD, &interval, sizeof(interval),
+                  h.lookahead_bytes.data + 4, h.lookahead_bytes.size - 4);
+    } else {
+        frame_present_lookahead(h.present, fut, interval);
+    }
+}
+
 void host_frame_present_restored(cpu_t *c) {
     if (!h.running) return;
     if (h.guest && h.guest != c->hw->gpu) gpu_tap(h.guest, NULL, NULL);
@@ -312,9 +411,11 @@ void host_frame_present_stop(int report) {
             fprintf(stderr, "Smooth motion corners: blended=%" PRIu64 " pgxp=%" PRIu64 " whole=%" PRIu64 "\n",
                     t.corners_blended, t.corners_pgxp, t.corners_whole);
     }
+    frame_lookahead_destroy(h.lookahead);
     frame_present_destroy(h.present);
     free(h.incoming.data); free(h.working.data);
     frame_record_bytes_free(&h.frame); frame_record_frame_free(&h.parsed);
+    frame_record_bytes_free(&h.lookahead_bytes); frame_record_frame_free(&h.lookahead_parsed);
     SDL_DestroyMutex(h.lock);
     memset(&h, 0, sizeof(h));
 }

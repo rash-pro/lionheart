@@ -21,6 +21,7 @@
  * own, is told when to keep and put back its copy. */
 #include <stdint.h>
 #include "frame_identity.h"
+#include "frame_skeleton.h"
 #include "gpu.h"
 
 /* The phase of the newest game frame: a pure function of when game frames
@@ -107,6 +108,33 @@ uint64_t frame_present_vblanks(const frame_present_t *);
  * latest state whole. Returns 1 when something moved between game frames. */
 int frame_present_draw(frame_present_t *, double t);
 const frame_present_clock_t *frame_present_timing(const frame_present_t *);
+
+/* Enable A+B+C enhanced smooth motion (SQUAD cubic splines, battle skeleton
+ * secondary physics, battle 2D HUD / FX tracking, and residual FX tagging).
+ * Off by default so offline/live parity tests keep their exact baseline. */
+void frame_present_enhanced(frame_present_t *, int on);
+
+/* Supply a speculative lookahead frame (N+1) and its exact VBlank interval
+ * from the Shadow-CPU engine (Component A). */
+int frame_present_lookahead(frame_present_t *, const frame_identity_frame_t *future, uint64_t next_interval);
+
+/* Supply read-only battle RAM telemetry (Component B). */
+void frame_present_telemetry(frame_present_t *, const frame_battle_telemetry_t *);
+
+/* Query an interpolated bone transform for HD 3D model skinning (Component B). */
+int frame_present_bone_at(const frame_present_t *, uint32_t run, uint8_t age,
+                          uint32_t num, uint32_t den, float m[3][3], float t[3]);
+
+/* Optional renderer callback (Component C): invoked before and after drawing
+ * a picture with its interpolation fraction alpha in [0, 1] and whether the
+ * active frame contains residual unlinked battle FX polygons. */
+typedef void (*frame_present_fx_cb_t)(void *context, float alpha, int has_residual, int end_of_draw);
+void frame_present_fx_callback(frame_present_t *, frame_present_fx_cb_t cb, void *context);
+
+/* Optional per-polygon residual FX tag callback (Component C): called right
+ * before executing each polygon packet during replay (1 = residual FX, 0 = exact). */
+typedef void (*frame_present_residual_cb_t)(void *context, int is_residual);
+void frame_present_residual_callback(frame_present_t *, frame_present_residual_cb_t cb, void *context);
 
 /* Totals since the presenter was created. */
 typedef struct {

@@ -162,6 +162,13 @@ void frame_identity_rtps(cpu_t *c, unsigned shift, int lm);
 void frame_identity_rtpt(cpu_t *c, unsigned shift, int lm);
 void frame_identity_gte_command(cpu_t *c, uint32_t opcode);
 
+/* Optional per-CPU projection tap for speculative shadow lookahead: when c
+ * matches target, RTPS/RTPT route to the supplied callbacks instead of the
+ * live service's state, leaving the real guest's identity stream untouched. */
+void frame_identity_set_shadow(const cpu_t *target,
+                               void (*on_rtps)(cpu_t *c, unsigned shift, int lm),
+                               void (*on_rtpt)(cpu_t *c, unsigned shift, int lm));
+
 /* Totals since the service started. */
 typedef struct {
     uint64_t frames, projections, polygons;

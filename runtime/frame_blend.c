@@ -84,8 +84,21 @@ typedef struct {
     int32_t neighbours[12];
 } vertex_t;
 
+enum { KEPT_SLOTS = 4 };
+
+/* Aux motion for battle 2D HUD (ATB bars, cursors, damage numbers) and
+ * unlinked semi-transparent battle FX (ribbons, particles, flashes). */
+enum { AUX_NONE = 0, AUX_2D_HUD = 1, AUX_FX_RIBBON = 2, AUX_FX_PARTICLE = 3, AUX_FX_FLASH = 4 };
+
+typedef struct {
+    uint8_t kind;
+    uint8_t corners;
+    uint32_t xy0[4], xy1[4];
+} aux_poly_t;
+
 struct frame_blend {
-    kept_t kept[3];
+    kept_t kept[KEPT_SLOTS];
+    kept_t future;               /* optional speculative N+1 lookahead frame (A) */
     unsigned latest;             /* index in kept of the newest frame */
     frame_blend_info_t info;
     /* The latest frame's polygons: per corner, a vertex or -1. */
@@ -108,6 +121,11 @@ struct frame_blend {
     uint64_t histogram[2048];
     size_t move_capacity;
     int straight;                /* every corner on a straight line, for comparison */
+    int cubic;                   /* A+B+C: SQUAD splines, Catmull-Rom, battle HUD/FX */
+    frame_blend_bone_hook_t bone_hook;
+    void *bone_hook_context;
+    aux_poly_t *aux;             /* per polygon: battle 2D HUD / FX fallback motion */
+    size_t aux_capacity;
     look_t *looks;               /* packets not yet in a frame, in serial order */
     size_t look_count, look_capacity;
     /* The latest frame's polygons: the same polygon a game frame earlier, by
@@ -147,15 +165,19 @@ frame_blend_t *frame_blend_create(void) {
 
 void frame_blend_screen(frame_blend_t *b, int32_t width, int32_t height) { b->screen[0] = width; b->screen[1] = height; }
 
+static void free_kept(kept_t *k) {
+    free(k->projections); free(k->runs); free(k->setups); free(k->jumped);
+    free(k->motions); free(k->placed); free(k->polygons); free(k->corner_keys); free(k->corner_heads);
+    free(k->corner_next); free(k->colours); free(k->packets); free(k->pages); free(k->coloured);
+    free(k->textures); free(k->texture_windows); free(k->draw_modes);
+}
+
 void frame_blend_destroy(frame_blend_t *b) {
     unsigned i;
     if (!b) return;
-    for (i = 0; i < 3; ++i) {
-        free(b->kept[i].projections); free(b->kept[i].runs); free(b->kept[i].setups); free(b->kept[i].jumped);
-        free(b->kept[i].motions); free(b->kept[i].placed); free(b->kept[i].polygons); free(b->kept[i].corner_keys); free(b->kept[i].corner_heads);
-        free(b->kept[i].corner_next); free(b->kept[i].colours); free(b->kept[i].packets); free(b->kept[i].pages); free(b->kept[i].coloured);
-        free(b->kept[i].textures); free(b->kept[i].texture_windows); free(b->kept[i].draw_modes);
-    }
+    for (i = 0; i < KEPT_SLOTS; ++i) free_kept(&b->kept[i]);
+    free_kept(&b->future);
+    free(b->aux);
     free(b->looks); free(b->before); free(b->hidden); free(b->fan); free(b->continued); free(b->forward[0]); free(b->forward[1]);
     free(b->ahead[0]); free(b->ahead[1]); free(b->leftovers);
     free(b->corners); free(b->codes); free(b->vertices); free(b->keys); free(b->slots); free(b->moves); free(b->surfaces);
@@ -164,7 +186,8 @@ void frame_blend_destroy(frame_blend_t *b) {
 
 void frame_blend_reset(frame_blend_t *b) {
     unsigned i;
-    for (i = 0; i < 3; ++i) b->kept[i].valid = 0;
+    for (i = 0; i < KEPT_SLOTS; ++i) b->kept[i].valid = 0;
+    b->future.valid = 0;
     memset(&b->info, 0, sizeof(b->info));
     b->look_count = 0; b->leftover_count = 0;
     memset(b->writes, 0, sizeof(b->writes));
@@ -175,6 +198,11 @@ void frame_blend_reset(frame_blend_t *b) {
 const frame_blend_info_t *frame_blend_info(const frame_blend_t *b) { return &b->info; }
 
 void frame_blend_straight(frame_blend_t *b, int on) { b->straight = on != 0; }
+void frame_blend_cubic(frame_blend_t *b, int on) { b->cubic = on != 0; }
+void frame_blend_bone_hook(frame_blend_t *b, frame_blend_bone_hook_t hook, void *context) {
+    b->bone_hook = hook;
+    b->bone_hook_context = context;
+}
 
 /* A continued packet must not sample a different texture or palette. Track
  * writes by VRAM tile, including render targets used as textures. A tile
@@ -317,8 +345,8 @@ uint32_t frame_blend_project(const int32_t view[3], int32_t ofx, int32_t ofy, ui
     return ((uint32_t)sx & 65535u) | (uint32_t)sy << 16;
 }
 
-static kept_t *kept_at(frame_blend_t *b, unsigned age) { return &b->kept[(b->latest + 3 - age) % 3]; }
-static const kept_t *kept_seen(const frame_blend_t *b, unsigned age) { return &b->kept[(b->latest + 3 - age) % 3]; }
+static kept_t *kept_at(frame_blend_t *b, unsigned age) { return &b->kept[(b->latest + KEPT_SLOTS - age) % KEPT_SLOTS]; }
+static const kept_t *kept_seen(const frame_blend_t *b, unsigned age) { return &b->kept[(b->latest + KEPT_SLOTS - age) % KEPT_SLOTS]; }
 
 static int keep(kept_t *k, const frame_identity_frame_t *f) {
     if (!grow((void **)&k->projections, &k->projection_capacity, f->projection_count, sizeof(*k->projections)) ||
@@ -372,14 +400,18 @@ static int terrain(const frame_blend_t *b, const frame_identity_polygon_t *q, un
 
 /* The step a frame's points moved by and, per run, the setup its paired
  * points stood under a game frame earlier, for its placed points. Every pair
- * of points under a zero translation outside runs paired whole is a step
- * pair: they must agree. */
-static int place_plan(kept_t *cur, const kept_t *prev) {
+ * of static terrain points agrees on step; animated sea vertices agree on
+ * (dx, dz) while bobbing slightly in y. */
+static int place_plan(kept_t *cur, const kept_t *prev, const frame_identity_frame_t *f) {
     size_t i;
     cur->stepped = 0;
     if (!grow((void **)&cur->placed, &cur->placed_capacity, cur->run_count, sizeof(*cur->placed))) return 0;
     for (i = 0; i < cur->run_count; ++i) cur->placed[i] = -1;
     if (!(cur->tag & FRAME_IDENTITY_POINTS) || !prev->valid || prev->number + 1 != cur->number) return 1;
+    if (f && f->step_votes) {
+        memcpy(cur->step, f->step, sizeof(cur->step));
+        cur->stepped = 1;
+    }
     for (i = 0; i < cur->projection_count; ++i) {
         const frame_identity_projection_t *p = &cur->projections[i], *o;
         int32_t d[3];
@@ -390,7 +422,10 @@ static int place_plan(kept_t *cur, const kept_t *prev) {
         if (!zero_translation(prev, o->run)) { cur->stepped = 0; return 1; }
         for (k = 0; k < 3; ++k) d[k] = p->input[k] - o->input[k];
         if (!cur->stepped) { memcpy(cur->step, d, sizeof(d)); cur->stepped = 1; }
-        else if (memcmp(cur->step, d, sizeof(d))) { cur->stepped = 0; return 1; }
+        else if (d[0] != cur->step[0] || d[2] != cur->step[2] ||
+                 d[1] - cur->step[1] < -32 || d[1] - cur->step[1] > 32) {
+            cur->stepped = 0; return 1;
+        }
         if (cur->placed[p->run] < 0) cur->placed[p->run] = (int32_t)prev->runs[o->run].setup;
     }
     return 1;
@@ -449,6 +484,12 @@ typedef struct motion {
     uint8_t settled;
     double base[3][3];           /* the rotation at the start, relative to the parent or not */
     double turn[4];              /* from the start to the end, a quaternion with w >= 0 */
+    double qa[4], qb[4];         /* SQUAD cubic Bezier inner control quaternions in local turn space */
+    double half_long[4];         /* half-turn quaternion when unwrapped > 150 deg */
+    double t_m0[3], t_m1[3];     /* clamped Hermite/Catmull-Rom translation tangents */
+    uint8_t cubic_rot;           /* 1: evaluate SQUAD cubic spline */
+    uint8_t cubic_pos;           /* 1: evaluate clamped Hermite cubic translation */
+    uint8_t unwrapped;           /* 1: >150 deg long-arc unwrapped via angular momentum */
     double stretch[2][3][3];     /* what the matrix holds besides its rotation */
     /* Evaluations, by alpha: num, den and the result. */
     uint32_t num[MOTION_CACHE], den[MOTION_CACHE];
@@ -562,6 +603,19 @@ static void normalize4(double q[4]) {
     if (n > 0) for (i = 0; i < 4; ++i) q[i] /= n;
 }
 
+static void q_mul(const double a[4], const double b[4], double out[4]) {
+    double o[4];
+    o[0] = a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3];
+    o[1] = a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2];
+    o[2] = a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1];
+    o[3] = a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0];
+    memcpy(out, o, sizeof(o));
+}
+
+static void q_conj(const double a[4], double out[4]) {
+    out[0] = a[0]; out[1] = -a[1]; out[2] = -a[2]; out[3] = -a[3];
+}
+
 /* The rotation a fraction a of the way along the arc from none to q (w >= 0),
  * at constant speed: the normalized sum of two unit quaternions lies halfway
  * between them on their arc, so halving the arc finds any fraction of it with
@@ -569,6 +623,8 @@ static void normalize4(double q[4]) {
 static void turn_by(const double q[4], double a, double out[4]) {
     double lo[4] = {1, 0, 0, 0}, hi[4], from = 0, to = 1, f;
     unsigned i, k;
+    if (a <= 0) { out[0] = 1; out[1] = out[2] = out[3] = 0; return; }
+    if (a >= 1) { memcpy(out, q, sizeof(hi)); return; }
     memcpy(hi, q, sizeof(hi));
     for (k = 0; k < 20; ++k) {
         double mid[4], at = (from + to) / 2;
@@ -580,6 +636,55 @@ static void turn_by(const double q[4], double a, double out[4]) {
     f = to > from ? (a - from) / (to - from) : 0;
     for (i = 0; i < 4; ++i) out[i] = lo[i] + (hi[i] - lo[i]) * f;
     normalize4(out);
+}
+
+static void q_slerp(const double a[4], const double b[4], double t, double out[4]) {
+    double bh[4], inv_a[4], delta[4], step[4], dot = 0;
+    unsigned i;
+    if (t <= 0) { memcpy(out, a, sizeof(bh)); return; }
+    if (t >= 1) { memcpy(out, b, sizeof(bh)); return; }
+    for (i = 0; i < 4; ++i) dot += a[i] * b[i];
+    for (i = 0; i < 4; ++i) bh[i] = dot < 0 ? -b[i] : b[i];
+    q_conj(a, inv_a);
+    q_mul(inv_a, bh, delta);
+    if (delta[0] < 0) for (i = 0; i < 4; ++i) delta[i] = -delta[i];
+    turn_by(delta, t, step);
+    q_mul(a, step, out);
+    normalize4(out);
+}
+
+/* Spherical cubic De Casteljau (SQUAD-equivalent C1 cubic on S^3) from identity
+ * to q1 via inner control quaternions qa and qb. Bit-exact at a=0 and a=1. */
+static void squad_by(const double q1[4], const double qa[4], const double qb[4], double a, double out[4]) {
+    double p0[4], p1[4], p2[4], r0[4], r1[4];
+    if (a <= 0) { out[0] = 1; out[1] = out[2] = out[3] = 0; return; }
+    if (a >= 1) { memcpy(out, q1, sizeof(p0)); return; }
+    turn_by(qa, a, p0);
+    q_slerp(qa, qb, a, p1);
+    q_slerp(qb, q1, a, p2);
+    q_slerp(p0, p1, a, r0);
+    q_slerp(p1, p2, a, r1);
+    q_slerp(r0, r1, a, out);
+}
+
+/* Clamped Fritsch-Carlson monotonic cubic tangent: preserves C1 velocity on
+ * smooth curves while preventing overshoot on sudden impacts or stops. */
+static double clamped_tangent(double prev_d, double next_d) {
+    double avg, lim;
+    if ((prev_d > 0 && next_d < 0) || (prev_d < 0 && next_d > 0)) return 0;
+    avg = 0.5 * (prev_d + next_d);
+    lim = 1.5 * (next_d >= 0 ? next_d : -next_d);
+    if (avg > lim) avg = lim;
+    if (avg < -lim) avg = -lim;
+    return avg;
+}
+
+static double hermite_eval(double p0, double p1, double m0, double m1, double a) {
+    double a2 = a * a, a3 = a2 * a;
+    if (a <= 0) return p0;
+    if (a >= 1) return p1;
+    return (2 * a3 - 3 * a2 + 1) * p0 + (a3 - 2 * a2 + a) * m0 +
+           (-2 * a3 + 3 * a2) * p1 + (a3 - a2) * m1;
 }
 
 /* A setup's matrix and translation in view units. */
@@ -620,15 +725,82 @@ static int carries(struct motion *a, struct motion *b, double *span) {
  * may also spin in place against what carries it (a weapon flipped in a
  * hand). A parent that moves on straight lines, whose matrix between the
  * ends is no rotation, carries nothing. */
-static void settle(frame_blend_t *b, kept_t *cur, size_t i, unsigned depth) {
+/* Compute SQUAD cubic tangents and clamped Hermite translation tangents for a
+ * turning run from its previous-frame motion and optional lookahead motion. */
+static void motion_build_cubic(motion_t *mo, const motion_t *prev_mo, const double *next_t, const double *next_turn) {
+    unsigned x;
+    double d_cur[3], d_prev[3], d_next[3];
+    int have_prev = prev_mo && prev_mo->kind == MOTION_TURN && !prev_mo->unwrapped;
+    mo->cubic_rot = 0;
+    mo->cubic_pos = 0;
+    if (mo->kind != MOTION_TURN || mo->unwrapped) return;
+    /* SQUAD control points qa (near identity) and qb (near turn). */
+    if (have_prev || next_turn) {
+        double qa[4], qb[4];
+        turn_by(mo->turn, 1.0 / 3.0, qa);
+        turn_by(mo->turn, 2.0 / 3.0, qb);
+        if (have_prev) {
+            double axis_dot = prev_mo->turn[1] * mo->turn[1] +
+                              prev_mo->turn[2] * mo->turn[2] +
+                              prev_mo->turn[3] * mo->turn[3];
+            double pnorm = root(prev_mo->turn[1] * prev_mo->turn[1] + prev_mo->turn[2] * prev_mo->turn[2] + prev_mo->turn[3] * prev_mo->turn[3]);
+            double cnorm = root(mo->turn[1] * mo->turn[1] + mo->turn[2] * mo->turn[2] + mo->turn[3] * mo->turn[3]);
+            if (pnorm > 1e-6 && cnorm > 1e-6 && axis_dot > 0.1 * pnorm * cnorm) {
+                double mid[4];
+                for (x = 0; x < 4; ++x) mid[x] = prev_mo->turn[x] + mo->turn[x];
+                normalize4(mid);
+                if (mid[0] < 0) for (x = 0; x < 4; ++x) mid[x] = -mid[x];
+                turn_by(mid, 1.0 / 3.0, qa);
+            }
+        }
+        if (next_turn) {
+            double axis_dot = next_turn[1] * mo->turn[1] +
+                              next_turn[2] * mo->turn[2] +
+                              next_turn[3] * mo->turn[3];
+            double nnorm = root(next_turn[1] * next_turn[1] + next_turn[2] * next_turn[2] + next_turn[3] * next_turn[3]);
+            double cnorm = root(mo->turn[1] * mo->turn[1] + mo->turn[2] * mo->turn[2] + mo->turn[3] * mo->turn[3]);
+            if (nnorm > 1e-6 && cnorm > 1e-6 && axis_dot > 0.1 * nnorm * cnorm) {
+                double inv_n[4], q_back[4], mid[4];
+                q_conj(next_turn, inv_n);
+                q_mul(mo->turn, inv_n, q_back);
+                if (q_back[0] < 0) for (x = 0; x < 4; ++x) q_back[x] = -q_back[x];
+                mid[0] = q_back[0] + 1.0;
+                mid[1] = q_back[1]; mid[2] = q_back[2]; mid[3] = q_back[3];
+                normalize4(mid);
+                q_slerp(mo->turn, mid, 1.0 / 3.0, qb);
+            }
+        }
+        memcpy(mo->qa, qa, sizeof(qa));
+        memcpy(mo->qb, qb, sizeof(qb));
+        mo->cubic_rot = 1;
+    }
+    /* Clamped Hermite translation tangents (only for root runs). */
+    if (mo->parent < 0 && (have_prev || next_t)) {
+        for (x = 0; x < 3; ++x) {
+            d_cur[x] = mo->t[1][x] - mo->t[0][x];
+            d_prev[x] = have_prev ? prev_mo->t[1][x] - prev_mo->t[0][x] : d_cur[x];
+            d_next[x] = next_t ? next_t[x] - mo->t[1][x] : d_cur[x];
+            mo->t_m0[x] = have_prev ? clamped_tangent(d_prev[x], d_cur[x]) : d_cur[x];
+            mo->t_m1[x] = next_t ? clamped_tangent(d_cur[x], d_next[x]) : d_cur[x];
+        }
+        mo->cubic_pos = 1;
+    }
+}
+
+static void settle(frame_blend_t *b, kept_t *cur, const kept_t *prev, size_t i, unsigned depth) {
     motion_t *mo = &cur->motions[i];
+    const motion_t *prev_mo = NULL;
     double best[4] = {-2, 0, 0, 0}, base[3][3], stretch[2][3][3];
     unsigned variant, e, x, y;
     if (mo->settled) return;
     mo->settled = 1;
+    mo->unwrapped = 0; mo->cubic_rot = 0; mo->cubic_pos = 0;
     if (mo->kind != MOTION_TURN) return;
+    if (prev && prev->valid && prev->motions && cur->runs[i].previous >= 0 &&
+        (size_t)cur->runs[i].previous < prev->run_count)
+        prev_mo = &prev->motions[cur->runs[i].previous];
     if (mo->parent >= 0) {
-        if (depth < 64) settle(b, cur, (size_t)mo->parent, depth + 1);
+        if (depth < 64) settle(b, cur, prev, (size_t)mo->parent, depth + 1);
         if (depth >= 64 || cur->motions[mo->parent].kind != MOTION_TURN) mo->parent = -1;
     }
     mo->relative = 0;
@@ -653,12 +825,39 @@ static void settle(frame_blend_t *b, kept_t *cur, size_t i, unsigned depth) {
         mo->kind = MOTION_LINE; mo->parent = -1;
         return;
     }
-    /* w is the cosine of half the angle. Past the limit, which way the part
-     * went is a guess: see FRAME_BLEND_TURN_LIMIT. */
+    /* w is the cosine of half the angle. Past the 150-degree limit, linear
+     * mode falls back to a straight line. In cubic/momentum mode (A+B), if the
+     * previous frame was spinning fast along a consistent axis, unwrap the
+     * rotation up to 240 degrees instead of collapsing a sword swing! */
     if (best[0] < TURN_COSINE) {
-        ++b->info.runs_far;
-        mo->kind = MOTION_LINE; mo->parent = -1;
-        return;
+        int can_unwrap = 0;
+        if (b->cubic && prev_mo && prev_mo->kind == MOTION_TURN && prev_mo->turn[0] < 0.965) {
+            double pnorm = root(prev_mo->turn[1] * prev_mo->turn[1] + prev_mo->turn[2] * prev_mo->turn[2] + prev_mo->turn[3] * prev_mo->turn[3]);
+            double cnorm = root(best[1] * best[1] + best[2] * best[2] + best[3] * best[3]);
+            if (pnorm > 1e-6 && cnorm > 1e-6) {
+                double align = (prev_mo->turn[1] * best[1] + prev_mo->turn[2] * best[2] + prev_mo->turn[3] * best[3]) / (pnorm * cnorm);
+                if (align > 0.7) {
+                    /* Same direction, just past 150 deg (150..180 deg): keep short arc. */
+                    can_unwrap = 1;
+                } else if (align < -0.7 && best[0] <= 0.5) {
+                    /* Wrapped past 180 deg (180..240 deg): take complementary long arc via half_long. */
+                    double cw = root((1.0 - best[0]) * 0.5);
+                    double sw = root((1.0 + best[0]) * 0.5);
+                    mo->half_long[0] = cw;
+                    mo->half_long[1] = -(best[1] / cnorm) * sw;
+                    mo->half_long[2] = -(best[2] / cnorm) * sw;
+                    mo->half_long[3] = -(best[3] / cnorm) * sw;
+                    normalize4(mo->half_long);
+                    mo->unwrapped = 1;
+                    can_unwrap = 1;
+                }
+            }
+        }
+        if (!can_unwrap) {
+            ++b->info.runs_far;
+            mo->kind = MOTION_LINE; mo->parent = -1;
+            return;
+        }
     }
     memcpy(mo->turn, best, sizeof(mo->turn)); memcpy(mo->base, base, sizeof(mo->base));
     memcpy(mo->stretch, stretch, sizeof(mo->stretch));
@@ -669,6 +868,7 @@ static void settle(frame_blend_t *b, kept_t *cur, size_t i, unsigned depth) {
             for (x = 0; x < 3; ++x) d[x] = mo->t[e][x] - a->t[e][x];
             matrix_apply(a->inverse[e], d, mo->j[e]);
         }
+    if (b->cubic) motion_build_cubic(mo, prev_mo, NULL, NULL);
 }
 
 /* How each run of cur that pairs with prev moves. A run whose matrix is a
@@ -724,7 +924,7 @@ static int motion_plan(frame_blend_t *b, kept_t *cur, const kept_t *prev) {
         if (at >= 0) cur->motions[i].parent = -1;
     }
     for (i = 0; i < cur->run_count; ++i) {
-        settle(b, cur, i, 0);
+        settle(b, cur, prev, i, 0);
         if (cur->motions[i].kind == MOTION_TURN) {
             ++b->info.runs_turning;
             if (cur->motions[i].parent >= 0) ++b->info.runs_attached;
@@ -734,7 +934,8 @@ static int motion_plan(frame_blend_t *b, kept_t *cur, const kept_t *prev) {
 }
 
 /* A run's matrix and translation at alpha = num / den. */
-static void motion_at(motion_t *motions, uint32_t run, uint32_t num, uint32_t den, double m[3][3], double t[3], unsigned depth) {
+static void motion_at(const frame_blend_t *b, motion_t *motions, uint32_t run, uint8_t age,
+                      uint32_t num, uint32_t den, double m[3][3], double t[3], unsigned depth) {
     motion_t *mo = &motions[run];
     double a = (double)num / den;
     unsigned k, x, y;
@@ -750,7 +951,19 @@ static void motion_at(motion_t *motions, uint32_t run, uint32_t num, uint32_t de
         }
     } else {
         double q[4], r[3][3], s[3][3], local[3][3];
-        turn_by(mo->turn, a, q);
+        if (mo->unwrapped) {
+            if (a <= 0.5) turn_by(mo->half_long, a * 2.0, q);
+            else {
+                double q2[4];
+                turn_by(mo->half_long, (a - 0.5) * 2.0, q2);
+                q_mul(mo->half_long, q2, q);
+                normalize4(q);
+            }
+        } else if (mo->cubic_rot) {
+            squad_by(mo->turn, mo->qa, mo->qb, a, q);
+        } else {
+            turn_by(mo->turn, a, q);
+        }
         rotation(q, r);
         matrix_multiply(mo->base, r, r);
         for (x = 0; x < 3; ++x)
@@ -758,7 +971,7 @@ static void motion_at(motion_t *motions, uint32_t run, uint32_t num, uint32_t de
         matrix_multiply(r, s, local);
         if (mo->parent >= 0) {
             double pm[3][3], pt[3], j[3];
-            motion_at(motions, (uint32_t)mo->parent, num, den, pm, pt, depth + 1);
+            motion_at(b, motions, (uint32_t)mo->parent, age, num, den, pm, pt, depth + 1);
             for (x = 0; x < 3; ++x) j[x] = mo->j[0][x] + (mo->j[1][x] - mo->j[0][x]) * a;
             if (mo->relative) matrix_multiply(pm, local, m);
             else memcpy(m, local, sizeof(local));
@@ -766,9 +979,14 @@ static void motion_at(motion_t *motions, uint32_t run, uint32_t num, uint32_t de
             for (x = 0; x < 3; ++x) t[x] += pt[x];
         } else {
             memcpy(m, local, sizeof(local));
-            for (x = 0; x < 3; ++x) t[x] = mo->t[0][x] + (mo->t[1][x] - mo->t[0][x]) * a;
+            if (mo->cubic_pos)
+                for (x = 0; x < 3; ++x) t[x] = hermite_eval(mo->t[0][x], mo->t[1][x], mo->t_m0[x], mo->t_m1[x], a);
+            else
+                for (x = 0; x < 3; ++x) t[x] = mo->t[0][x] + (mo->t[1][x] - mo->t[0][x]) * a;
         }
     }
+    if (b && b->bone_hook && num && num < den && depth == 0)
+        (void)b->bone_hook(b->bone_hook_context, run, age, num, den, m, t);
     k = mo->next++ % MOTION_CACHE;
     mo->num[k] = num; mo->den[k] = den;
     memcpy(mo->at_m[k], m, sizeof(mo->at_m[k])); memcpy(mo->at_t[k], t, sizeof(mo->at_t[k]));
@@ -779,10 +997,10 @@ static void motion_at(motion_t *motions, uint32_t run, uint32_t num, uint32_t de
  * the game put it at every fraction, and not a unit beside it every other
  * picture; the margin takes up what rebuilding its matrix in doubles costs,
  * far less than the 1/4096 of a unit MAC holds. */
-static void turned(motion_t *motions, const vertex_t *v, uint32_t num, uint32_t den, int32_t view[3]) {
+static void turned(const frame_blend_t *b, motion_t *motions, const vertex_t *v, uint32_t num, uint32_t den, int32_t view[3]) {
     double m[3][3], t[3], in[3] = {v->input[0], v->input[1], v->input[2]}, out[3];
     unsigned x;
-    motion_at(motions, (uint32_t)v->run, num, den, m, t, 0);
+    motion_at(b, motions, (uint32_t)v->run, v->age, num, den, m, t, 0);
     matrix_apply(m, in, out);
     for (x = 0; x < 3; ++x) {
         double at = out[x] + t[x] + 1e-6;
@@ -1013,7 +1231,7 @@ static unsigned ends(frame_blend_t *b, const frame_identity_polygon_t *q, unsign
         for (k = 1; k < 4 && v->run >= 0; ++k) {
             int32_t view[3];
             int64_t h = (int64_t)(v->h[0] & 65535u) + ((int64_t)(v->h[1] & 65535u) - (int64_t)(v->h[0] & 65535u)) * k / 4;
-            turned(at->motions, v, k, 4, view);
+            turned(b, at->motions, v, k, 4, view);
             if (h >= saturate(v->shift ? view[2] : asr(view[2], 12), 0, 65535) * 2) v->run = -1;
         }
     }
@@ -1390,12 +1608,150 @@ static void follow(frame_blend_t *b, const kept_t *cur) {
     }
 }
 
+/* Battle 2D HUD (ATB/HP bars, translating cursors/trigger/damage sprites) and
+ * unlinked semi-transparent battle FX (ribbon strip-shift, particle clusters,
+ * and 1-frame additive flashes). Runs only when cubic/enhanced mode is enabled
+ * on battle frames (mode 3). */
+static void battle_aux_plan(frame_blend_t *b, const kept_t *cur, const kept_t *prev) {
+    size_t i, j;
+    unsigned c;
+    uint8_t *used;
+    if (!cur->polygon_count) return;
+    memset(b->aux, 0, cur->polygon_count * sizeof(*b->aux));
+    if (!b->cubic || (cur->tag & 0xffffu) != 3u || !prev->valid || prev->number + 1 != cur->number ||
+        cur->reason != FRAME_BLEND_KEPT || !prev->polygon_count)
+        return;
+    used = calloc(prev->polygon_count, 1);
+    if (!used) return;
+    for (i = 0; i < cur->polygon_count; ++i) {
+        const frame_identity_polygon_t *q = &cur->polygons[i];
+        int three_d = b->corners[i][0] >= 0;
+        int all_moving = 0;
+        if (three_d && !b->hidden[i]) {
+            all_moving = 1;
+            for (c = 0; c < q->corners; ++c)
+                if (b->vertices[b->corners[i][c]].pinned) { all_moving = 0; break; }
+        }
+        if (all_moving) continue;
+        /* 1. 2D Battle HUD: untextured monotonic bars (ATB/HP) and rigidly
+         * translating sprites/quads (cursors, trigger bar, damage numbers). */
+        if (!three_d && q->corners == 4) {
+            int qx[4], qy[4], qminx = 32767, qmaxx = -32768, qminy = 32767, qmaxy = -32768;
+            int is_tex = (q->opcode & 4) != 0;
+            int best_j = -1, best_d = 25;
+            for (c = 0; c < 4; ++c) {
+                qx[c] = low(q->xy[c]); qy[c] = high(q->xy[c]);
+                if (qx[c] < qminx) qminx = qx[c];
+                if (qx[c] > qmaxx) qmaxx = qx[c];
+                if (qy[c] < qminy) qminy = qy[c];
+                if (qy[c] > qmaxy) qmaxy = qy[c];
+            }
+            for (j = 0; j < prev->polygon_count; ++j) {
+                const frame_identity_polygon_t *r = &prev->polygons[j];
+                int rx[4], ry[4], rminx = 32767, rmaxx = -32768, rminy = 32767, rmaxy = -32768;
+                if (used[j] || r->opcode != q->opcode || r->corners != 4) continue;
+                if (cur->coloured[i] && prev->coloured[j]) {
+                    if (is_tex && cur->pages[i] != prev->pages[j]) continue;
+                    if (!is_tex && cur->colours[i][0] != prev->colours[j][0]) continue;
+                }
+                for (c = 0; c < 4; ++c) {
+                    rx[c] = low(r->xy[c]); ry[c] = high(r->xy[c]);
+                    if (rx[c] < rminx) rminx = rx[c];
+                    if (rx[c] > rmaxx) rmaxx = rx[c];
+                    if (ry[c] < rminy) rminy = ry[c];
+                    if (ry[c] > rmaxy) rmaxy = ry[c];
+                }
+                if (!is_tex && qminy == rminy && qmaxy == rmaxy && qmaxy - qminy <= 16 &&
+                    ((qminx == rminx) != (qmaxx == rmaxx))) {
+                    /* Monotonic horizontal bar anchored on left or right edge. */
+                    int dl = abs(qminx - rminx), dr = abs(qmaxx - rmaxx);
+                    if (dl + dr > 0 && dl + dr < best_d) {
+                        best_d = dl + dr; best_j = (int)j;
+                    }
+                } else if (qmaxx - qminx == rmaxx - rminx && qmaxy - qminy == rmaxy - rminy &&
+                           qmaxx - qminx <= 64 && qmaxy - qminy <= 64) {
+                    /* Rigidly translating UI sprite / cursor / damage digit. */
+                    int dx = qx[0] - rx[0], dy = qy[0] - ry[0], d = abs(dx) > abs(dy) ? abs(dx) : abs(dy);
+                    int rigid = d > 0 && d < best_d;
+                    for (c = 1; c < 4 && rigid; ++c)
+                        if (qx[c] - rx[c] != dx || qy[c] - ry[c] != dy) rigid = 0;
+                    if (rigid) { best_d = d; best_j = (int)j; }
+                }
+            }
+            if (best_j >= 0) {
+                used[best_j] = 1;
+                b->aux[i].kind = AUX_2D_HUD;
+                b->aux[i].corners = 4;
+                memcpy(b->aux[i].xy0, prev->polygons[best_j].xy, sizeof(b->aux[i].xy0));
+                memcpy(b->aux[i].xy1, q->xy, sizeof(b->aux[i].xy1));
+                continue;
+            }
+            if (!(q->opcode & 2)) continue;
+        }
+        /* 2. Semi-transparent unlinked battle FX: ribbon strip-shift, particle
+         * centroid cluster matching, and ephemeral flash smoothing. */
+        if ((q->opcode & 2) && !b->hidden[i]) {
+            int qcx = 0, qcy = 0, qrad = 0, best_j = -1, second_d = 10000, best_d = 33;
+            int ribbon_j = -1;
+            for (c = 0; c < q->corners; ++c) { qcx += low(q->xy[c]); qcy += high(q->xy[c]); }
+            qcx /= (int)q->corners; qcy /= (int)q->corners;
+            for (c = 0; c < q->corners; ++c) {
+                int d = abs(low(q->xy[c]) - qcx) + abs(high(q->xy[c]) - qcy);
+                if (d > qrad) qrad = d;
+            }
+            for (j = 0; j < prev->polygon_count; ++j) {
+                const frame_identity_polygon_t *r = &prev->polygons[j];
+                int rcx = 0, rcy = 0, rrad = 0, d, shared = 0;
+                unsigned a2;
+                if (used[j] || r->opcode != q->opcode || r->corners != q->corners) continue;
+                if ((q->opcode & 4) && cur->coloured[i] && prev->coloured[j] && cur->pages[i] != prev->pages[j]) continue;
+                /* Ribbon strip-shift check: 2 corners of q lie within 4px of 2 corners of r. */
+                if (q->corners == 4 && ribbon_j < 0) {
+                    for (c = 0; c < 4; ++c)
+                        for (a2 = 0; a2 < 4; ++a2)
+                            if (abs(low(q->xy[c]) - low(r->xy[a2])) <= 4 &&
+                                abs(high(q->xy[c]) - high(r->xy[a2])) <= 4) { ++shared; break; }
+                    if (shared == 2) ribbon_j = (int)j;
+                }
+                for (c = 0; c < r->corners; ++c) { rcx += low(r->xy[c]); rcy += high(r->xy[c]); }
+                rcx /= (int)r->corners; rcy /= (int)r->corners;
+                for (c = 0; c < r->corners; ++c) {
+                    int rd = abs(low(r->xy[c]) - rcx) + abs(high(r->xy[c]) - rcy);
+                    if (rd > rrad) rrad = rd;
+                }
+                if (qrad > 0 && rrad > 0 && (qrad > rrad * 2 + 6 || rrad > qrad * 2 + 6)) continue;
+                d = abs(qcx - rcx) > abs(qcy - rcy) ? abs(qcx - rcx) : abs(qcy - rcy);
+                if (d > 0 && d < best_d) { second_d = best_d; best_d = d; best_j = (int)j; }
+                else if (d > 0 && d < second_d) second_d = d;
+            }
+            if (ribbon_j >= 0) {
+                used[ribbon_j] = 1;
+                b->aux[i].kind = AUX_FX_RIBBON;
+                b->aux[i].corners = (uint8_t)q->corners;
+                memcpy(b->aux[i].xy0, prev->polygons[ribbon_j].xy, sizeof(b->aux[i].xy0));
+                memcpy(b->aux[i].xy1, q->xy, sizeof(b->aux[i].xy1));
+            } else if (best_j >= 0 && best_d * 2 <= second_d + 2) {
+                used[best_j] = 1;
+                b->aux[i].kind = AUX_FX_PARTICLE;
+                b->aux[i].corners = (uint8_t)q->corners;
+                memcpy(b->aux[i].xy0, prev->polygons[best_j].xy, sizeof(b->aux[i].xy0));
+                memcpy(b->aux[i].xy1, q->xy, sizeof(b->aux[i].xy1));
+            } else if (cur->coloured[i]) {
+                b->aux[i].kind = AUX_FX_FLASH;
+                b->aux[i].corners = (uint8_t)q->corners;
+            }
+        }
+    }
+    free(used);
+}
+
 int frame_blend_add(frame_blend_t *b, const frame_identity_frame_t *f) {
     kept_t *cur, *prev;
     frame_blend_info_t *info = &b->info;
     uint32_t i, c;
     int changed;
-    b->latest = (b->latest + 1) % 3;
+    b->latest = (b->latest + 1) % KEPT_SLOTS;
+    b->future.valid = 0;
     cur = kept_at(b, 0); prev = kept_at(b, 1);
     memset(info, 0, sizeof(*info));
     info->number = f->number; info->vblank = f->vblank;
@@ -1405,12 +1761,13 @@ int frame_blend_add(frame_blend_t *b, const frame_identity_frame_t *f) {
         !grow((void **)&b->codes, &b->code_capacity, f->polygon_count, sizeof(*b->codes)) ||
         !grow((void **)&b->hidden, &b->hidden_capacity, f->polygon_count, sizeof(*b->hidden)) ||
         !grow((void **)&b->fan, &b->fan_capacity, f->polygon_count, sizeof(*b->fan)) ||
+        !grow((void **)&b->aux, &b->aux_capacity, f->polygon_count + 1, sizeof(*b->aux)) ||
         !surfaces(b, f)) {
         cur->valid = 0;
         return 0;
     }
     attach_looks(b, cur, f);
-    if (!place_plan(cur, prev)) { cur->valid = 0; return 0; }
+    if (!place_plan(cur, prev, f)) { cur->valid = 0; return 0; }
     if (f->flags & (FRAME_IDENTITY_RESET | FRAME_IDENTITY_OVERFLOW)) cur->reason = FRAME_BLEND_NO_HISTORY;
     else if (f->flags & FRAME_IDENTITY_EXCLUDED) cur->reason = FRAME_BLEND_EXCLUDED;
     else if (!prev->valid || prev->number + 1 != f->number) cur->reason = FRAME_BLEND_NO_HISTORY;
@@ -1533,6 +1890,7 @@ int frame_blend_add(frame_blend_t *b, const frame_identity_frame_t *f) {
             if (!b->vertices[b->corners[i][c]].pinned && !b->hidden[i] && b->vertices[b->corners[i][c]].run >= 0) ++info->corners_turning;
     }
     info->polygon_count = f->polygon_count;
+    battle_aux_plan(b, cur, prev);
     if (!leftovers(b, cur)) { cur->valid = 0; return 0; }
     return 1;
 }
@@ -1578,7 +1936,7 @@ static uint32_t place(const frame_blend_t *b, const vertex_t *v, uint32_t num, u
         y = high(v->sxy[1]) + (y >= 0 ? (y + n / 2) / n : -((-y + n / 2) / n));
         return (uint32_t)(uint16_t)x | (uint32_t)(uint16_t)y << 16;
     }
-    if (v->run >= 0 && num && num < den) turned(kept_seen(b, v->age)->motions, v, num, den, view);
+    if (v->run >= 0 && num && num < den) turned(b, kept_seen(b, v->age)->motions, v, num, den, view);
     else for (a = 0; a < 3; ++a) view[a] = between(v->view[0][a], v->view[1][a], num, den);
     return frame_blend_project(view, between(v->ofx[0], v->ofx[1], num, den), between(v->ofy[0], v->ofy[1], num, den),
                                (uint32_t)between((int32_t)v->h[0], (int32_t)v->h[1], num, den), v->shift, v->lm);
@@ -1631,6 +1989,15 @@ unsigned frame_blend_fractions(const frame_blend_t *b, uint64_t serial, uint32_t
     uint64_t i = serial - b->info.first_polygon;
     unsigned c, mask = 0;
     if (serial < b->info.first_polygon || i >= b->info.polygon_count || !den || num > den || b->hidden[i]) return 0;
+    if (b->cubic && b->aux && b->aux[i].kind >= AUX_2D_HUD && b->aux[i].kind <= AUX_FX_PARTICLE) {
+        double a = (double)num / den;
+        for (c = 0; c < b->aux[i].corners; ++c) {
+            xy[c][0] = (float)(low(b->aux[i].xy0[c]) + (low(b->aux[i].xy1[c]) - low(b->aux[i].xy0[c])) * a);
+            xy[c][1] = (float)(high(b->aux[i].xy0[c]) + (high(b->aux[i].xy1[c]) - high(b->aux[i].xy0[c])) * a);
+            mask |= 1u << c;
+        }
+        return mask;
+    }
     for (c = 0; c < 4 && b->corners[i][c] >= 0; ++c) {
         const vertex_t *v = &b->vertices[b->corners[i][c]];
         double at[2];
@@ -1734,6 +2101,15 @@ unsigned frame_blend_polygon(const frame_blend_t *b, uint64_t serial, uint32_t n
     int32_t at[4][3];
     const vertex_t *vs[4];
     if (serial < b->info.first_polygon || i >= b->info.polygon_count || !den || num > den || b->hidden[i]) return 0;
+    if (b->cubic && b->aux && b->aux[i].kind >= AUX_2D_HUD && b->aux[i].kind <= AUX_FX_PARTICLE) {
+        for (c = 0; c < b->aux[i].corners; ++c) {
+            int32_t x = between(low(b->aux[i].xy0[c]), low(b->aux[i].xy1[c]), num, den);
+            int32_t y = between(high(b->aux[i].xy0[c]), high(b->aux[i].xy1[c]), num, den);
+            xy[c] = ((uint32_t)x & 65535u) | (uint32_t)y << 16;
+            mask |= 1u << c;
+        }
+        return mask;
+    }
     for (c = 0; c < 4; ++c) {
         const vertex_t *v;
         int32_t *view = at[c];
@@ -1801,7 +2177,23 @@ unsigned frame_blend_colours(const frame_blend_t *b, uint64_t serial, uint32_t n
     uint64_t i = serial - b->info.first_polygon;
     const uint32_t *from, *to;
     unsigned c, a, mask = 0, op;
-    if (serial < b->info.first_polygon || i >= b->info.polygon_count || !den || num > den || b->before[i] < 0 ||
+    if (serial < b->info.first_polygon || i >= b->info.polygon_count || !den || num > den) return 0;
+    /* Ephemeral 1-frame semi-transparent battle flashes: smooth intensity ramp
+     * across sub-frames so 15fps flashes shimmer instead of strobing. */
+    if (b->cubic && b->aux && b->aux[i].kind == AUX_FX_FLASH && num < den && cur->coloured[i]) {
+        uint32_t ramp_num = num * 3 + den;
+        uint32_t ramp_den = den * 4;
+        to = cur->colours[i];
+        for (c = 0; c < cur->polygons[i].corners; ++c) {
+            uint32_t out = 0;
+            for (a = 0; a < 24; a += 8)
+                out |= (uint32_t)between(0, (int32_t)((to[c] >> a) & 255u), ramp_num, ramp_den) << a;
+            colours[c] = out;
+            if (out != to[c]) mask |= 1u << c;
+        }
+        return mask;
+    }
+    if (b->before[i] < 0 ||
         cur->polygons[i].age[0] > 1 || kept_seen(b, cur->polygons[i].age[0])->reason != FRAME_BLEND_KEPT) return 0;
     op = cur->polygons[i].opcode;
     from = prev->colours[b->before[i]]; to = cur->colours[i];
@@ -1843,4 +2235,88 @@ unsigned frame_blend_ground(const frame_blend_t *b, unsigned i, uint32_t num, ui
     n = 1 + q->corners * (1 + !!(q->opcode & 4)) + (q->corners - 1) * !!(q->opcode & 16);
     memcpy(words + 2, k->packets[i], n * sizeof(*words));
     return n + 2;
+}
+
+/* Speculative lookahead (Component A): supply frame N+1 so active SQUAD and
+ * Hermite splines receive exact future tangents (qb, t_m1) with zero added lag. */
+int frame_blend_lookahead(frame_blend_t *b, const frame_identity_frame_t *future) {
+    kept_t *cur, *prev;
+    size_t i, j, k;
+    if (!b) return 0;
+    if (!future) { b->future.valid = 0; return 1; }
+    if (!b->cubic) return 1;
+    cur = kept_at(b, 0); prev = kept_at(b, 1);
+    if (!cur->valid || cur->reason != FRAME_BLEND_KEPT || !cur->motions) return 1;
+    if (!keep(&b->future, future)) { b->future.valid = 0; return 0; }
+    for (i = 0; i < cur->run_count; ++i) {
+        motion_t *mo = &cur->motions[i];
+        const motion_t *prev_mo = NULL;
+        const frame_identity_run_t *r = &cur->runs[i];
+        int32_t fut_idx = -1;
+        double fm[3][3], ft[3], rot0[3][3], p0[3][3], rot1[3][3], p1[3][3], delta[3][3], next_turn[4];
+        unsigned x, y;
+        if (mo->kind != MOTION_TURN || mo->unwrapped) continue;
+        /* Match run i in cur to a unique run with identical key in future. */
+        for (j = 0; j < b->future.run_count; ++j) {
+            const frame_identity_run_t *fr = &b->future.runs[j];
+            if (fr->key != r->key || fr->count != r->count) continue;
+            if (fr->previous == (int32_t)i) { fut_idx = (int32_t)j; break; }
+            if (fut_idx < 0) fut_idx = (int32_t)j;
+            else { fut_idx = -1; break; }
+        }
+        if (fut_idx < 0) continue;
+        setup_transform(&b->future.setups[b->future.runs[fut_idx].setup], fm, ft);
+        if (!polar(mo->m[1], rot0, p0) || !polar(fm, rot1, p1)) continue;
+        if ((matrix_determinant(mo->m[1]) < 0) != (matrix_determinant(fm) < 0)) continue;
+        for (x = 0; x < 3; ++x)
+            for (y = 0; y < 3; ++y)
+                delta[x][y] = rot0[0][x] * rot1[0][y] + rot0[1][x] * rot1[1][y] + rot0[2][x] * rot1[2][y];
+        quaternion(delta, next_turn);
+        if (next_turn[0] < TURN_COSINE) continue;
+        if (prev && prev->valid && prev->motions && r->previous >= 0 && (size_t)r->previous < prev->run_count)
+            prev_mo = &prev->motions[r->previous];
+        motion_build_cubic(mo, prev_mo, ft, next_turn);
+        for (k = 0; k < MOTION_CACHE; ++k) mo->den[k] = 0;
+    }
+    return 1;
+}
+
+int frame_blend_bone_at(const frame_blend_t *b, uint32_t run, uint8_t age,
+                        uint32_t num, uint32_t den, float m[3][3], float t[3]) {
+    const kept_t *k;
+    double dm[3][3], dt[3];
+    unsigned x, y;
+    if (!b || !den || num > den || age >= KEPT_SLOTS) return 0;
+    k = kept_seen(b, age);
+    if (!k->valid || !k->motions || run >= k->run_count || k->motions[run].kind == MOTION_NONE) return 0;
+    motion_at(b, k->motions, run, age, num, den, dm, dt, 0);
+    for (x = 0; x < 3; ++x) {
+        for (y = 0; y < 3; ++y) m[x][y] = (float)dm[x][y];
+        t[x] = (float)dt[x];
+    }
+    return 1;
+}
+
+int frame_blend_is_residual(const frame_blend_t *b, uint64_t serial) {
+    uint64_t i;
+    unsigned c;
+    const kept_t *cur;
+    if (!b || serial < b->info.first_polygon) return 0;
+    i = serial - b->info.first_polygon;
+    if (i >= b->info.polygon_count || b->hidden[i]) return 0;
+    cur = kept_seen(b, 0);
+    if (!cur->valid) return 0;
+    /* Cleanly-tracked 2D HUD or ribbons/particles are NOT residual. */
+    if (b->cubic && b->aux) {
+        if (b->aux[i].kind == AUX_FX_FLASH) return 1;
+        if (b->aux[i].kind >= AUX_2D_HUD && b->aux[i].kind <= AUX_FX_PARTICLE) return 0;
+    }
+    /* Unlinked or held 3D/semi-transparent FX polygons go to the residual layer. */
+    if (b->corners[i][0] >= 0) {
+        for (c = 0; c < cur->polygons[i].corners; ++c)
+            if (b->vertices[b->corners[i][c]].pinned) return 1;
+        return 0;
+    }
+    /* Non-projected semi-transparent polygons in battle are CPU FX billboards. */
+    return ((cur->tag & 0xffffu) == 3u && (cur->polygons[i].opcode & 2u)) ? 1 : 0;
 }

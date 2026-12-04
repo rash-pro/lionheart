@@ -69,7 +69,17 @@ struct frame_present {
     int consumed;
     frame_blend_t *blend;
     frame_layer_t *layer;
+    frame_skeleton_t *skeleton;
     frame_present_clock_t clock;
+    uint64_t predicted_interval; /* Component A exact future interval (0 = none) */
+    uint64_t interval_hist[5];   /* recent cadence window for spike filtering */
+    unsigned interval_count;
+    int enhanced;
+    int has_residual_fx;
+    frame_present_fx_cb_t fx_cb;
+    void *fx_ctx;
+    frame_present_residual_cb_t residual_cb;
+    void *residual_ctx;
     uint64_t vblanks;
     int failed;
     frame_present_totals_t totals;
@@ -89,7 +99,8 @@ frame_present_t *frame_present_create(void) {
     if (!p) return NULL;
     p->gpu = gpu_create(); p->checkpoint = gpu_create();
     p->blend = frame_blend_create(); p->layer = frame_layer_create();
-    if (!p->gpu || !p->checkpoint || !p->blend || !p->layer) { frame_present_destroy(p); return NULL; }
+    p->skeleton = frame_skeleton_create();
+    if (!p->gpu || !p->checkpoint || !p->blend || !p->layer || !p->skeleton) { frame_present_destroy(p); return NULL; }
     gpu_observe(p->gpu, &counter, p);
     frame_present_clock_reset(&p->clock);
     return p;
@@ -99,6 +110,7 @@ void frame_present_destroy(frame_present_t *p) {
     if (!p) return;
     free(p->gpu); free(p->checkpoint);
     frame_blend_destroy(p->blend); frame_layer_destroy(p->layer);
+    frame_skeleton_destroy(p->skeleton);
     free(p->journal.data); free(p->corners);
     free(p);
 }
@@ -109,6 +121,35 @@ void frame_present_renderer(frame_present_t *p, const frame_present_renderer_t *
 }
 void frame_present_fractions(frame_present_t *p, int on) { p->fractions = on; }
 void frame_present_precision(frame_present_t *p, int mode) { p->precision = mode; }
+void frame_present_enhanced(frame_present_t *p, int on) {
+    if (!p) return;
+    p->enhanced = on != 0;
+    frame_blend_cubic(p->blend, p->enhanced);
+    frame_blend_bone_hook(p->blend, p->enhanced ? frame_skeleton_bone_hook : NULL, p->enhanced ? p->skeleton : NULL);
+}
+int frame_present_lookahead(frame_present_t *p, const frame_identity_frame_t *future, uint64_t next_interval) {
+    if (!p) return 0;
+    if (next_interval > 0 && next_interval <= FRAME_IDENTITY_GAP) {
+        p->predicted_interval = next_interval;
+        if (p->clock.ready && p->enhanced) p->clock.interval = next_interval;
+    }
+    return frame_blend_lookahead(p->blend, future);
+}
+void frame_present_telemetry(frame_present_t *p, const frame_battle_telemetry_t *t) {
+    if (p && p->skeleton) frame_skeleton_telemetry(p->skeleton, t);
+}
+int frame_present_bone_at(const frame_present_t *p, uint32_t run, uint8_t age,
+                          uint32_t num, uint32_t den, float m[3][3], float t[3]) {
+    return p ? frame_blend_bone_at(p->blend, run, age, num, den, m, t) : 0;
+}
+void frame_present_fx_callback(frame_present_t *p, frame_present_fx_cb_t cb, void *context) {
+    if (!p) return;
+    p->fx_cb = cb; p->fx_ctx = context;
+}
+void frame_present_residual_callback(frame_present_t *p, frame_present_residual_cb_t cb, void *context) {
+    if (!p) return;
+    p->residual_cb = cb; p->residual_ctx = context;
+}
 uint64_t frame_present_vblanks(const frame_present_t *p) { return p->vblanks; }
 const frame_present_clock_t *frame_present_timing(const frame_present_t *p) { return &p->clock; }
 frame_present_totals_t frame_present_totals(const frame_present_t *p) { return p->totals; }
@@ -142,7 +183,9 @@ void frame_present_sync(frame_present_t *p, gpu_t *guest, uint64_t polygon) {
     p->journal.size = 0; p->mark = 0; p->have_mark = 0; p->consumed = 0; p->vblank = 0;
     p->corner_count = 0;
     frame_blend_reset(p->blend); frame_layer_reset(p->layer);
+    frame_skeleton_reset(p->skeleton);
     frame_present_clock_reset(&p->clock);
+    p->predicted_interval = 0; p->interval_count = 0; p->has_residual_fx = 0;
     p->vblanks = 0; p->failed = 0;
     ++p->totals.syncs;
 }
@@ -427,6 +470,11 @@ static void feed(frame_present_t *p, const uint8_t *w, unsigned words, at_t *at)
                     }
                 gpu_subpixel(g, fraction);
             }
+            if (p->residual_cb) p->residual_cb(p->residual_ctx, frame_blend_is_residual(p->blend, p->serial));
+            gpu_gp0_words(g, packet, n);
+            if (p->residual_cb) p->residual_cb(p->residual_ctx, 0);
+            w += n * 4; words -= n;
+            continue;
         }
         gpu_gp0_words(g, packet, n);
         w += n * 4; words -= n;
@@ -504,6 +552,10 @@ static void replay(frame_present_t *p, at_t *at, size_t until, int all) {
     size_t i = 0;
     int whole = !at || at->num >= at->den;
     if (p->renderer.between) p->renderer.between(p->renderer.context, !whole && !p->consumed);
+    if (p->fx_cb) {
+        float alpha = (!at || at->den == 0 || whole || p->consumed) ? 1.0f : (float)at->num / (float)at->den;
+        p->fx_cb(p->fx_ctx, alpha, p->has_residual_fx, 0);
+    }
     restore(p);
     while (i + 5 <= until) {
         unsigned tag = p->journal.data[i], count;
@@ -522,19 +574,58 @@ static void replay(frame_present_t *p, at_t *at, size_t until, int all) {
         p->consumed = 1;
     }
     if (p->consumed && p->mark) trim(p, p->mark);
+    if (p->fx_cb) {
+        float alpha = (!at || at->den == 0 || whole || p->consumed) ? 1.0f : (float)at->num / (float)at->den;
+        p->fx_cb(p->fx_ctx, alpha, p->has_residual_fx, 1);
+    }
+}
+
+/* Median-of-3/5 cadence stabilizer: prevents a single 5-VBlank battle effect
+ * spike from over-stretching the following normal 4-VBlank frame. */
+static uint64_t stabilize_interval(frame_present_t *p, uint64_t raw) {
+    uint64_t tmp[5];
+    unsigned n, i, j;
+    if (p->predicted_interval > 0 && p->predicted_interval <= FRAME_IDENTITY_GAP) {
+        uint64_t pred = p->predicted_interval;
+        p->predicted_interval = 0;
+        return pred;
+    }
+    if (raw == 0 || raw > FRAME_IDENTITY_GAP) { p->interval_count = 0; return raw; }
+    if (p->interval_count < 5) p->interval_hist[p->interval_count++] = raw;
+    else {
+        memmove(p->interval_hist, p->interval_hist + 1, 4 * sizeof(p->interval_hist[0]));
+        p->interval_hist[4] = raw;
+    }
+    if (p->interval_count < 3) return raw;
+    /* If the last two frames agree on a new rate, adopt it immediately. */
+    if (p->interval_hist[p->interval_count - 1] == p->interval_hist[p->interval_count - 2]) return raw;
+    n = p->interval_count;
+    memcpy(tmp, p->interval_hist, n * sizeof(tmp[0]));
+    for (i = 0; i < n; ++i)
+        for (j = i + 1; j < n; ++j)
+            if (tmp[j] < tmp[i]) { uint64_t s = tmp[i]; tmp[i] = tmp[j]; tmp[j] = s; }
+    return tmp[n / 2];
 }
 
 int frame_present_frame(frame_present_t *p, const frame_identity_frame_t *f, int32_t width, int32_t height) {
     const frame_blend_info_t *info;
     int history;
+    uint32_t i;
     if (p->failed) return 0;
     /* The frame before ends where this one starts: the checkpoint goes there,
      * drawing it whole once more if no draw got it to 1. */
     if (p->have_mark && !p->consumed) { replay(p, NULL, p->mark, 1); ++p->totals.advances; }
     p->mark = p->journal.size; p->have_mark = 1; p->consumed = 0;
     if (width > 0 && height > 0) frame_blend_screen(p->blend, width, height);
+    if (p->enhanced && p->skeleton) (void)frame_skeleton_update(p->skeleton, f);
     if (!frame_blend_add(p->blend, f)) { p->failed = 1; ++p->totals.failures; return 0; }
     info = frame_blend_info(p->blend);
+    p->has_residual_fx = 0;
+    if (p->enhanced) {
+        for (i = 0; i < info->polygon_count; ++i) {
+            if (frame_blend_is_residual(p->blend, info->first_polygon + i)) { p->has_residual_fx = 1; break; }
+        }
+    }
     /* The layers move only where the 3D blends from the frame before. */
     history = info->reason == FRAME_BLEND_KEPT;
     if (!frame_layer_end(p->layer, history)) { p->failed = 1; ++p->totals.failures; return 0; }
@@ -542,6 +633,8 @@ int frame_present_frame(frame_present_t *p, const frame_identity_frame_t *f, int
      * what it draws from the frame before (battle draws each frame from the
      * projections of the one before); excluded scenes are shown whole. */
     frame_present_clock_frame(&p->clock, p->vblanks, !(f->flags & FRAME_IDENTITY_EXCLUDED));
+    if (p->enhanced && p->clock.ready)
+        p->clock.interval = stabilize_interval(p, p->clock.interval);
     return 1;
 }
 

@@ -263,6 +263,12 @@ public:
      * (used when Smooth Motion restores a VRAM checkpoint to replay a frame). */
     void begin_replay_pass();
 
+    /* Sets the Smooth Motion sub-frame interpolation fraction alpha in [0, 1]
+     * (1.0 = exact game frame). When 0 < alpha < 1, HD model bones interpolate
+     * smoothly from the previous cached pose via polar-decomposed slerp. */
+    void set_smooth_alpha(float alpha) { smooth_alpha_ = alpha; }
+    float smooth_alpha() const { return smooth_alpha_; }
+
     /* Diagnostic/testing accessors. */
     size_t captured_run_count() const;
     uint32_t suppressed_count_this_frame() const { return suppressed_this_frame_; }
@@ -313,6 +319,7 @@ private:
         std::string model_id;
         std::shared_ptr<const HdModel> model;
         std::vector<GteBoneMatrix> bones;
+        std::vector<GteBoneMatrix> prev_bones;
         float ofx = 0.0f, ofy = 0.0f, h = 0.0f;
         std::unordered_set<uint64_t> tex_hashes;
         std::unordered_map<uint32_t, uint16_t> sxy_to_sz;
@@ -356,6 +363,7 @@ private:
     int last_draw_ox_ = 0;
     int last_draw_oy_ = 0;
     uint32_t suppressed_this_frame_ = 0;
+    float smooth_alpha_ = 1.0f;
 };
 
 } // namespace HostHD
