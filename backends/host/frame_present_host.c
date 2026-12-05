@@ -42,10 +42,14 @@ static struct {
     uint32_t last_tag;
     int running, queued;
     int precision;           /* PGXP's corners are taken for the presenter */
-    /* The queue: the guest thread appends to incoming; the drawing thread
-     * takes it whole and works through it outside the lock. */
+    /* The queue: the guest thread stages a complete VBlank in staging and
+     * commits it atomically into incoming on VBlank; the drawing thread takes
+     * incoming whole and works through it outside the lock. */
     SDL_mutex *lock;
-    buffer_t incoming, working;
+    buffer_t staging, incoming, working;
+    double last_t;
+    uint64_t last_t_end;
+    int last_t_valid;
     frame_record_bytes_t frame, lookahead_bytes;
     frame_record_frame_t parsed, lookahead_parsed;
     void (*rebind)(gpu_t *);
@@ -69,6 +73,64 @@ static void put(buffer_t *b, unsigned tag, const void *a, size_t na, const void 
     b->size += need;
 }
 
+/* Frees the guest copies a queue still holds. */
+static void release(buffer_t *b) {
+    size_t i = 0;
+    while (i + 5 <= b->size) {
+        uint32_t size;
+        memcpy(&size, b->data + i + 1, 4);
+        if (b->data[i] == EVENT_SYNC) {
+            gpu_t *copy;
+            memcpy(&copy, b->data + i + 5 + 8, sizeof(copy));
+            free(copy);
+        }
+        i += 5 + size;
+    }
+    b->size = 0;
+}
+
+static void stage(unsigned tag, const void *a, size_t na, const void *c, size_t nc) {
+    put(&h.staging, tag, a, na, c, nc);
+}
+
+/* Commits the guest's completed VBlank atomically to incoming so the presenter
+ * thread never drains mid-VBlank (e.g. between GP1(05h) and battle HUD DMA). */
+static void commit_staged(void) {
+    if (!h.staging.size && !h.staging.failed) return;
+    SDL_LockMutex(h.lock);
+    if (h.staging.failed) {
+        h.incoming.failed = 1;
+        release(&h.staging);
+        h.staging.failed = 0;
+    } else if (!h.incoming.size && !h.incoming.failed) {
+        buffer_t t = h.incoming;
+        h.incoming = h.staging;
+        h.staging = t;
+        h.staging.size = 0;
+    } else if (!h.incoming.failed) {
+        size_t need = h.incoming.size + h.staging.size;
+        if (need > h.incoming.capacity) {
+            size_t n = h.incoming.capacity ? h.incoming.capacity * 2 : 1 << 20;
+            uint8_t *d;
+            while (n < need) n *= 2;
+            if (!(d = realloc(h.incoming.data, n))) {
+                h.incoming.failed = 1;
+                release(&h.staging);
+            } else {
+                h.incoming.data = d; h.incoming.capacity = n;
+            }
+        }
+        if (!h.incoming.failed) {
+            memcpy(h.incoming.data + h.incoming.size, h.staging.data, h.staging.size);
+            h.incoming.size += h.staging.size;
+            h.staging.size = 0;
+        }
+    } else {
+        release(&h.staging);
+    }
+    SDL_UnlockMutex(h.lock);
+}
+
 static void event(unsigned tag, const void *a, size_t na, const void *c, size_t nc) {
     SDL_LockMutex(h.lock);
     put(&h.incoming, tag, a, na, c, nc);
@@ -77,29 +139,31 @@ static void event(unsigned tag, const void *a, size_t na, const void *c, size_t 
 
 static void tap_gp0(void *context, const uint8_t *words, unsigned count) {
     (void)context;
-    if (h.queued) event(EVENT_GP0, words, (size_t)count * 4, NULL, 0);
+    if (h.queued) stage(EVENT_GP0, words, (size_t)count * 4, NULL, 0);
     else frame_present_gp0(h.present, words, count);
 }
 static void tap_gp1(void *context, uint32_t word) {
     (void)context;
-    if (h.queued) event(EVENT_GP1, &word, 4, NULL, 0);
+    if (h.queued) stage(EVENT_GP1, &word, 4, NULL, 0);
     else frame_present_gp1(h.present, word);
 }
 static void tap_read(void *context) {
     (void)context;
-    if (h.queued) event(EVENT_READ, NULL, 0, NULL, 0);
+    if (h.queued) stage(EVENT_READ, NULL, 0, NULL, 0);
     else frame_present_read(h.present);
 }
 static void tap_vblank(void *context) {
     (void)context;
-    if (h.queued) event(EVENT_VBLANK, NULL, 0, NULL, 0);
-    else frame_present_vblank(h.present);
+    if (h.queued) {
+        stage(EVENT_VBLANK, NULL, 0, NULL, 0);
+        commit_staged();
+    } else frame_present_vblank(h.present);
 }
 static const gpu_tap_t tap = {tap_gp0, tap_gp1, tap_read, tap_vblank};
 
 static void command(void *context, const uint32_t *packet, unsigned count, uint64_t polygon) {
     (void)context;
-    if (h.queued) event(EVENT_COMMAND, &polygon, 8, packet, (size_t)count * 4);
+    if (h.queued) stage(EVENT_COMMAND, &polygon, 8, packet, (size_t)count * 4);
     else frame_present_command(h.present, packet, count, polygon);
 #ifdef FF8_PGXP
     /* PGXP resolves a corner on the guest's GPU, which is about to draw it:
@@ -114,7 +178,7 @@ static void command(void *context, const uint32_t *packet, unsigned count, uint6
             uint8_t payload[12 + sizeof(corner)];
             uint32_t m = mask;
             memcpy(payload, &polygon, 8); memcpy(payload + 8, &m, 4); memcpy(payload + 12, corner, sizeof(corner));
-            event(EVENT_CORNERS, payload, sizeof(payload), NULL, 0);
+            stage(EVENT_CORNERS, payload, sizeof(payload), NULL, 0);
         }
         else frame_present_corners(h.present, polygon, mask, corner);
     }
@@ -153,7 +217,7 @@ static void sink(void *context, const frame_identity_frame_t *f) {
     h.last_frame_number = f->number;
     h.last_tag = f->tag;
     capture_battle_telemetry(h.guest_cpu, &tel);
-    if (h.queued) event(EVENT_TELEMETRY, &tel, sizeof(tel), NULL, 0);
+    if (h.queued) stage(EVENT_TELEMETRY, &tel, sizeof(tel), NULL, 0);
     else frame_present_telemetry(h.present, &tel);
     gpu_display(h.guest, &x, &y, &w, &hh, &rgb24, &enabled);
     if (h.queued) {
@@ -162,7 +226,7 @@ static void sink(void *context, const frame_identity_frame_t *f) {
         h.frame.size = 0;
         frame_record_serialize(&h.frame, f);
         /* Without the four-byte tag the stream gives each frame, as frame_record_parse takes it. */
-        if (!h.frame.failed) event(EVENT_FRAME, size, sizeof(size), h.frame.data + 4, h.frame.size - 4);
+        if (!h.frame.failed) stage(EVENT_FRAME, size, sizeof(size), h.frame.data + 4, h.frame.size - 4);
     } else frame_present_frame(h.present, f, w, hh);
 }
 
@@ -187,6 +251,8 @@ static void sync_with(gpu_t *guest) {
     uint64_t polygon = frame_identity_totals().polygons;
     gpu_t *copy;
     if (!h.queued) { frame_present_sync(h.present, guest, polygon); return; }
+    release(&h.staging);
+    h.staging.failed = 0;
     if (!(copy = gpu_create())) return;
     gpu_copy(copy, guest);
     event(EVENT_SYNC, &polygon, 8, &copy, sizeof(copy));
@@ -247,25 +313,10 @@ gpu_t *host_frame_present_gpu(void) { return h.running ? frame_present_gpu(h.pre
 
 void host_frame_present_queue(int on, void (*rebind)(gpu_t *)) {
     if (!h.running) return;
+    if (!on && h.queued) commit_staged();
     SDL_LockMutex(h.lock);
     h.queued = on; h.rebind = rebind;
     SDL_UnlockMutex(h.lock);
-}
-
-/* Frees the guest copies a queue still holds. */
-static void release(buffer_t *b) {
-    size_t i = 0;
-    while (i + 5 <= b->size) {
-        uint32_t size;
-        memcpy(&size, b->data + i + 1, 4);
-        if (b->data[i] == EVENT_SYNC) {
-            gpu_t *copy;
-            memcpy(&copy, b->data + i + 5 + 8, sizeof(copy));
-            free(copy);
-        }
-        i += 5 + size;
-    }
-    b->size = 0;
 }
 
 /* On the drawing thread: everything the guest queued since, in order. */
@@ -357,9 +408,26 @@ static void drain(void) {
 void host_frame_present_take(void) { if (h.queued) drain(); }
 
 gpu_t *host_frame_present_draw(cpu_t *c, double since, int whole) {
+    double t;
     if (h.queued) drain();
     else if (c && c->hw->gpu != h.guest) host_frame_present_restored(c);
-    frame_present_draw(h.present, whole ? -1 : (double)frame_present_vblanks(h.present) + since);
+    if (whole) {
+        h.last_t_valid = 0;
+        t = -1;
+    } else {
+        const frame_present_clock_t *k = frame_present_timing(h.present);
+        t = (double)frame_present_vblanks(h.present) + since;
+        if (h.queued && k->ready) {
+            if (h.last_t_valid && h.last_t_end == k->end && t < h.last_t && h.last_t - t < 1.5)
+                t = h.last_t;
+            h.last_t = t;
+            h.last_t_end = k->end;
+            h.last_t_valid = 1;
+        } else {
+            h.last_t_valid = 0;
+        }
+    }
+    frame_present_draw(h.present, t);
     return frame_present_gpu(h.present);
 }
 
@@ -401,7 +469,7 @@ void host_frame_present_stop(int report) {
     host_gpu_checkpoints(0);
 #endif
     frame_identity_stop();
-    release(&h.incoming); release(&h.working);
+    release(&h.staging); release(&h.incoming); release(&h.working);
     if (report) {
         frame_present_totals_t t = frame_present_totals(h.present);
         const frame_present_clock_t *k = frame_present_timing(h.present);
@@ -414,7 +482,7 @@ void host_frame_present_stop(int report) {
     }
     frame_lookahead_destroy(h.lookahead);
     frame_present_destroy(h.present);
-    free(h.incoming.data); free(h.working.data);
+    free(h.staging.data); free(h.incoming.data); free(h.working.data);
     frame_record_bytes_free(&h.frame); frame_record_frame_free(&h.parsed);
     frame_record_bytes_free(&h.lookahead_bytes); frame_record_frame_free(&h.lookahead_parsed);
     SDL_DestroyMutex(h.lock);

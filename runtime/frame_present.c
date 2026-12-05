@@ -251,6 +251,8 @@ typedef struct {
     uint32_t num, den;
     int after;               /* past the display-start change that ends the frame */
     int beneath;             /* what the frame culled at the screen's edge is drawn */
+    unsigned leftover_cursor, leftover_total;
+    uint32_t leftover_next_poly;
     uint32_t offsets, sprites;
     int blended;             /* something was drawn elsewhere than recorded */
 } at_t;
@@ -292,10 +294,72 @@ static void beneath(frame_present_t *p, at_t *at) {
         gpu_gp0(p->gpu, window);
     }
 
-    for (i = 0; i < frame_blend_leftovers(p->blend); ++i) {
-        uint32_t words[12];
+    {
+        unsigned total = frame_blend_leftovers(p->blend);
+        for (i = 0; i < total; ++i) {
+            uint32_t words[12];
+            uint8_t packet[12 * 4];
+            if (frame_blend_leftover_order(p->blend, i, NULL, NULL) > 0) break;
+            if (!(n = frame_blend_leftover(p->blend, i, at->num, at->den, words))) continue;
+            if (p->precision && p->fractions) {
+                float xy[4][2], depth[4] = {0, 0, 0, 0}, fraction[4][2] = {{0, 0}, {0, 0}, {0, 0}, {0, 0}};
+                unsigned op = words[0] >> 24, corners = (op & 8) ? 4 : 3, c, word = 1, known = 0;
+                frame_blend_leftover_precise(p->blend, i, at->num, at->den, xy, depth);
+                for (c = 0; c < corners; ++c) {
+                    if (c && (op & 16)) ++word;
+                    fraction[c][0] = xy[c][0] - 0.5f - low(words[word]);
+                    fraction[c][1] = xy[c][1] - 0.5f - high(words[word]);
+                    word += (op & 4) ? 2 : 1;
+                    if (depth[c] > 0) ++known;
+                }
+                gpu_subpixel(p->gpu, fraction);
+                if (p->precision == 2 && known == corners) gpu_subpixel_depth(p->gpu, depth);
+                p->precise_applied = 1;
+                p->totals.corners_blended += corners;
+            }
+            for (k = 0; k < n; ++k) put_le32(packet + k * 4, words[k]);
+            gpu_gp0_words(p->gpu, packet, n);
+            p->serial = serial;
+            at->blended = 1;
+            drawn = 1;
+        }
+        at->leftover_cursor = i;
+        at->leftover_total = total;
+        at->leftover_next_poly = i < total ? frame_blend_leftover_order(p->blend, i, NULL, NULL) : 0;
+    }
+    /* A textured polygon sets the texture page, its semi-transparency
+     * included, for what is drawn after it: the frame's first polygon must
+     * find the game's (an untextured shadow would otherwise blend in the
+     * page's mode of something culled at the edge). */
+    if (drawn) {
+        uint8_t e1[4];
+        put_le32(e1, 0xe1000000u | (page & 0x3fffu));
+        gpu_gp0_words(p->gpu, e1, 1);
+    }
+}
+
+/* Depth-ordered outgoing world-map terrain leftovers scheduled right before
+ * polygon poly_idx: drawn after the sky dome and distant terrain, before
+ * closer terrain, models, and HUD, preserving GP0(E1)/GP0(E2) around them. */
+static void emit_depth_leftovers(frame_present_t *p, at_t *at, uint32_t poly_idx) {
+    uint64_t serial = p->serial;
+    const gpu_raster_t *state = gpu_raster_state(p->gpu);
+    uint32_t saved_mode = 0xe1000000u | (state->mode & 0x3fffu);
+    uint32_t saved_window = 0xe2000000u | (state->window & 0xfffffu);
+    int drawn = 0;
+    while (at->leftover_cursor < at->leftover_total) {
+        uint32_t dm = 0, tw = 0, words[12];
         uint8_t packet[12 * 4];
+        unsigned i = at->leftover_cursor, n, k;
+        uint32_t order = frame_blend_leftover_order(p->blend, i, &dm, &tw);
+        if (order > poly_idx) {
+            at->leftover_next_poly = order;
+            break;
+        }
+        ++at->leftover_cursor;
         if (!(n = frame_blend_leftover(p->blend, i, at->num, at->den, words))) continue;
+        if (dm) gpu_gp0(p->gpu, dm);
+        if (tw) gpu_gp0(p->gpu, tw);
         if (p->precision && p->fractions) {
             float xy[4][2], depth[4] = {0, 0, 0, 0}, fraction[4][2] = {{0, 0}, {0, 0}, {0, 0}, {0, 0}};
             unsigned op = words[0] >> 24, corners = (op & 8) ? 4 : 3, c, word = 1, known = 0;
@@ -318,14 +382,10 @@ static void beneath(frame_present_t *p, at_t *at) {
         at->blended = 1;
         drawn = 1;
     }
-    /* A textured polygon sets the texture page, its semi-transparency
-     * included, for what is drawn after it: the frame's first polygon must
-     * find the game's (an untextured shadow would otherwise blend in the
-     * page's mode of something culled at the edge). */
+    if (at->leftover_cursor >= at->leftover_total) at->leftover_next_poly = 0;
     if (drawn) {
-        uint8_t e1[4];
-        put_le32(e1, 0xe1000000u | (page & 0x3fffu));
-        gpu_gp0_words(p->gpu, e1, 1);
+        gpu_gp0(p->gpu, saved_mode);
+        gpu_gp0(p->gpu, saved_window);
     }
 }
 
@@ -423,6 +483,12 @@ static void feed(frame_present_t *p, const uint8_t *w, unsigned words, at_t *at)
         memcpy(packet, w, n * 4);
         if (op >= 0x20 && op < 0x40 && !at->beneath && p->serial >= frame_blend_info(p->blend)->first_polygon)
             beneath(p, at);
+        if (op >= 0x20 && op < 0x40 && at->leftover_cursor < at->leftover_total &&
+            p->serial >= frame_blend_info(p->blend)->first_polygon) {
+            uint64_t poly_idx = p->serial - frame_blend_info(p->blend)->first_polygon;
+            if (poly_idx >= (uint64_t)at->leftover_next_poly)
+                emit_depth_leftovers(p, at, (uint32_t)poly_idx);
+        }
         if (!at->after && op == 0xe5) {
             uint32_t word;
             float fx = 0, fy = 0;

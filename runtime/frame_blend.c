@@ -60,6 +60,9 @@ typedef struct {
     uint32_t words[12];
     int32_t vertex[4];
     int facing;                 /* terrain keeps the winding it was drawn with */
+    uint32_t draw_mode;         /* saved GP0(E1) word for depth-ordered leftovers */
+    uint32_t texture_window;    /* saved GP0(E2) word for depth-ordered leftovers */
+    uint32_t before_polygon;    /* 0 = beneath whole frame; > 0 = before polygon index */
 } leftover_t;
 
 /* Both ends of a vertex: where it stood in the frame before (a) and now (b). */
@@ -1701,7 +1704,11 @@ static int leftovers(frame_blend_t *b, kept_t *cur) {
     size_t i, k;
     unsigned c, a;
     int32_t *run_fwd[2] = {NULL, NULL};
+    uint32_t *ter_poly = NULL;
+    int64_t *ter_z = NULL;
+    size_t ter_count = 0;
     int is_battle_cubic = b->cubic && (cur->tag & 0xffffu) == 3u;
+    int is_world_cubic = b->cubic && cur->stepped;
     b->leftover_count = 0;
     if (!prev->valid || prev->number + 1 != cur->number || cur->reason == FRAME_BLEND_NO_HISTORY) return 1;
     if (!grow((void **)&b->continued, &b->continued_capacity, prev->polygon_count, sizeof(*b->continued))) return 0;
@@ -1764,6 +1771,58 @@ static int leftovers(frame_blend_t *b, kept_t *cur) {
                 zero_translation(from, from->projections[o].run))
                 b->ahead[a][from->projections[o].run] = (int32_t)at->runs[p->run].setup;
         }
+        /* When an entire world-map terrain block leaves the screen, none of its
+         * projections appear in at, leaving b->ahead[a][run] == -1. If every
+         * paired terrain run in from agreed on one world camera setup in at,
+         * reuse that setup for culled zero-translation terrain runs too. */
+        if (b->cubic && at->stepped) {
+            int32_t common = -1;
+            int unique = 1;
+            for (k = 0; k < from->run_count && unique; ++k) {
+                int32_t s = b->ahead[a][k];
+                if (s < 0 || (size_t)s >= at->setup_count) continue;
+                if (common < 0) common = s;
+                else if (memcmp(&at->setups[common], &at->setups[s], sizeof(at->setups[0]))) unique = 0;
+            }
+            if (common >= 0 && unique) {
+                for (k = 0; k < from->run_count; ++k)
+                    if (b->ahead[a][k] < 0 && zero_translation(from, (uint32_t)k))
+                        b->ahead[a][k] = common;
+            }
+        }
+    }
+    /* On the world map (cubic), build a back-to-front depth profile of cur's
+     * terrain polygons so outgoing screen-edge terrain leftovers (e.g. a
+     * foreground canyon cliff leaving the screen edge) can be injected at their
+     * true 3D depth instead of at polygon 0 underneath the sky dome and distant
+     * background terrain. */
+    if (is_world_cubic && cur->polygon_count) {
+        ter_poly = malloc(cur->polygon_count * sizeof(*ter_poly));
+        ter_z = malloc(cur->polygon_count * sizeof(*ter_z));
+        if (ter_poly && ter_z) {
+            for (i = 0; i < cur->polygon_count; ++i) {
+                const frame_identity_polygon_t *cq = &cur->polygons[i];
+                int64_t zsum = 0;
+                unsigned zcnt = 0;
+                if (b->corners[i][0] < 0 || b->hidden[i] || !terrain(b, cq, 0)) continue;
+                for (c = 0; c < cq->corners; ++c) {
+                    const vertex_t *v = &b->vertices[b->corners[i][c]];
+                    int64_t z0, z1;
+                    if (v->pinned || v->floating) continue;
+                    z0 = v->shift ? v->view[0][2] : asr(v->view[0][2], 12);
+                    z1 = v->shift ? v->view[1][2] : asr(v->view[1][2], 12);
+                    zsum += (z0 + z1) / 2;
+                    ++zcnt;
+                }
+                if (zcnt == cq->corners) {
+                    ter_poly[ter_count] = (uint32_t)i;
+                    ter_z[ter_count] = zsum / (int64_t)zcnt;
+                    ++ter_count;
+                }
+            }
+        } else {
+            free(ter_poly); free(ter_z); ter_poly = NULL; ter_z = NULL;
+        }
     }
     for (i = 0; i < prev->polygon_count; ++i) {
         frame_identity_polygon_t q = prev->polygons[i];
@@ -1775,8 +1834,9 @@ static int leftovers(frame_blend_t *b, kept_t *cur) {
         if (b->continued[i] || !prev->coloured[i] || !drawn(&q)) continue;
         outgoing_corners(b, &q);
         world = terrain(b, &q, 1);
-        if (world && ((q.opcode & 2) || prev->texture_windows[i] != b->window ||
-            prev->draw_modes[i] != (b->mode & 0xe00u) ||
+        if (world && ((q.opcode & 2) ||
+            (!is_world_cubic && (prev->texture_windows[i] != b->window ||
+                                 prev->draw_modes[i] != (b->mode & 0xe00u))) ||
             prev->textures[i] != texture_revision(b, prev->packets[i]))) world = 0;
         for (c = 0; c < q.corners; ++c) {
             int32_t p;
@@ -1811,19 +1871,21 @@ static int leftovers(frame_blend_t *b, kept_t *cur) {
         }
         if (c < q.corners) continue;
         {
+            int outgoing_edge = (x1 < 0 || y1 < 0 || x0 >= b->screen[0] || y0 >= b->screen[1]) ||
+                                (stepped && (x0 < 0 || y0 < 0 || x1 >= b->screen[0] || y1 >= b->screen[1]));
             int battle_edge = is_battle_cubic && !(q.opcode & 2) &&
                               (battle_frustum ||
                                ((x0 < 0 || y0 < 0 || x1 >= b->screen[0] || y1 >= b->screen[1] - 12) &&
                                 (x1 - x0 < 960 && y1 - y0 < 720)));
-            if (!world && !battle_edge &&
-                !(x1 < 0 || y1 < 0 || x0 >= b->screen[0] || y0 >= b->screen[1]) &&
-                !(stepped && (x0 < 0 || y0 < 0 || x1 >= b->screen[0] || y1 >= b->screen[1]))) continue;
+            if (!world && !battle_edge && !outgoing_edge) continue;
             if (!grow((void **)&b->leftovers, &b->leftover_capacity, b->leftover_count + 1, sizeof(*b->leftovers)) ||
                 !grow((void **)&b->vertices, &b->vertex_capacity, b->vertex_count + q.corners, sizeof(*b->vertices))) {
                 free(run_fwd[0]); free(run_fwd[1]);
+                free(ter_poly); free(ter_z);
                 return 0;
             }
             l = &b->leftovers[b->leftover_count];
+            memset(l, 0, sizeof(*l));
             for (c = 0; c < q.corners; ++c) {
                 vertex_t *v = &b->vertices[b->vertex_count + c];
                 memset(v, 0, sizeof(*v));
@@ -1834,11 +1896,50 @@ static int leftovers(frame_blend_t *b, kept_t *cur) {
             if (c < q.corners) continue;
             memcpy(l->words, prev->packets[i], sizeof(l->words));
             l->facing = (world || battle_edge) ? facing(prev->polygons[i].xy) : 0;
+            l->draw_mode = 0xe1000000u | prev->draw_modes[i];
+            l->texture_window = 0xe2000000u | prev->texture_windows[i];
+            l->before_polygon = 0;
+            if (is_world_cubic && world && outgoing_edge && ter_count > 0) {
+                int64_t zsum = 0;
+                for (c = 0; c < q.corners; ++c) {
+                    const vertex_t *v = &b->vertices[l->vertex[c]];
+                    int64_t z0 = v->shift ? v->view[0][2] : asr(v->view[0][2], 12);
+                    int64_t z1 = v->shift ? v->view[1][2] : asr(v->view[1][2], 12);
+                    zsum += (z0 + z1) / 2;
+                }
+                zsum /= (int64_t)q.corners;
+                /* Find the first cur terrain polygon at or closer than zsum
+                 * (so this culled cliff/terrain triangle draws AFTER the sky
+                 * dome and distant terrain, and BEFORE closer terrain/models/HUD). */
+                l->before_polygon = ter_poly[ter_count - 1];
+                for (k = 0; k < ter_count; ++k) {
+                    if (ter_z[k] <= zsum) {
+                        l->before_polygon = ter_poly[k];
+                        break;
+                    }
+                }
+            }
         }
         b->vertex_count += q.corners;
         ++b->leftover_count;
     }
+    /* Stable insertion sort by before_polygon so frame_present can scan
+     * leftovers in O(1) amortized time per polygon while preserving prev's
+     * back-to-front painter's order for ties. */
+    if (is_world_cubic && b->leftover_count > 1) {
+        for (i = 1; i < b->leftover_count; ++i) {
+            leftover_t key = b->leftovers[i];
+            size_t j = i;
+            if (b->leftovers[i - 1].before_polygon <= key.before_polygon) continue;
+            while (j > 0 && b->leftovers[j - 1].before_polygon > key.before_polygon) {
+                b->leftovers[j] = b->leftovers[j - 1];
+                --j;
+            }
+            b->leftovers[j] = key;
+        }
+    }
     free(run_fwd[0]); free(run_fwd[1]);
+    free(ter_poly); free(ter_z);
     b->info.leftovers = (uint32_t)b->leftover_count;
     return 1;
 }
@@ -2212,20 +2313,37 @@ int frame_blend_add(frame_blend_t *b, const frame_identity_frame_t *f) {
         for (i = 0; i < b->vertex_count; ++i) {
             vertex_t *w = &b->vertices[i];
             int32_t mx = 0, my = 0;
+            int32_t minx = INT32_MAX, maxx = INT32_MIN, miny = INT32_MAX, maxy = INT32_MIN;
+            int32_t keep_n[12];
             unsigned k, good_n = 0;
             if (!w->pinned || w->neighbour_count < 2) continue;
             for (k = 0; k < w->neighbour_count; ++k) {
                 const vertex_t *n = &b->vertices[w->neighbours[k]];
+                int32_t dx, dy;
                 if (n->pinned || n->floating) continue;
-                mx += low(n->sxy[1]) - low(n->sxy[0]);
-                my += high(n->sxy[1]) - high(n->sxy[0]);
-                ++good_n;
+                dx = low(n->sxy[1]) - low(n->sxy[0]);
+                dy = high(n->sxy[1]) - high(n->sxy[0]);
+                mx += dx; my += dy;
+                if (dx < minx) minx = dx;
+                if (dx > maxx) maxx = dx;
+                if (dy < miny) miny = dy;
+                if (dy > maxy) maxy = dy;
+                keep_n[good_n++] = w->neighbours[k];
             }
             if (good_n >= 2) {
-                mx /= (int32_t)good_n; my /= (int32_t)good_n;
-                w->floating = 1; w->pinned = 0; w->run = -1;
-                w->sxy[0] = (uint32_t)(uint16_t)(low(w->sxy[1]) - mx) |
-                            (uint32_t)(uint16_t)(high(w->sxy[1]) - my) << 16;
+                int32_t avgx = mx / (int32_t)good_n, avgy = my / (int32_t)good_n;
+                int32_t sx = maxx - minx, sy = maxy - miny;
+                /* Only float when neighbours move coherently (prevents
+                 * stretching across foreground-cliff / background seams), and
+                 * keep only the non-pinned, non-floating neighbours so place()
+                 * never recurses or dilutes the average with pinned vertices. */
+                if (sx * 4 <= 8 + abs(avgx) && sy * 4 <= 8 + abs(avgy)) {
+                    w->floating = 1; w->pinned = 0; w->run = -1;
+                    w->neighbour_count = (uint8_t)good_n;
+                    memcpy(w->neighbours, keep_n, good_n * sizeof(keep_n[0]));
+                    w->sxy[0] = (uint32_t)(uint16_t)(low(w->sxy[1]) - avgx) |
+                                (uint32_t)(uint16_t)(high(w->sxy[1]) - avgy) << 16;
+                }
             }
         }
         if (next_pin) {
@@ -2488,6 +2606,14 @@ unsigned frame_blend_leftover_precise(const frame_blend_t *b, unsigned index, ui
         depth[c] = z > 0 && z <= 65535 ? (float)z : 0;
     }
     return (1u << corners) - 1;
+}
+
+uint32_t frame_blend_leftover_order(const frame_blend_t *b, unsigned index,
+                                    uint32_t *draw_mode, uint32_t *texture_window) {
+    if (!b || index >= b->leftover_count) return 0;
+    if (draw_mode) *draw_mode = b->leftovers[index].draw_mode;
+    if (texture_window) *texture_window = b->leftovers[index].texture_window;
+    return b->leftovers[index].before_polygon;
 }
 
 /* Incoming terrain is the other half of the same mesh: its newest packet

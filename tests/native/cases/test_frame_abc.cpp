@@ -54,6 +54,11 @@ LH_TEST(test_battle_limb_ambiguity_and_unpaired_overlap_resolve_without_splittin
     LH_CONTAINS(out, "battle-limb-resolve: mask=f moving=1/1");
 }
 
+LH_TEST(test_world_map_outgoing_edge_leftover_depth_orders_after_sky) {
+    auto out = run(t, "world-edge-leftover");
+    LH_CONTAINS(out, "world-edge-leftover: classic=0 cubic=2 dm=e1000200 tw=e200001f");
+}
+
 LH_TEST(test_vulkan_fx_optical_flow_shaders_exist_and_compile) {
     auto shader_dir = t.root() / "backends" / "host" / "shaders";
     LH_CHECK(lh::fs::exists(shader_dir / "fx_flow.frag"));

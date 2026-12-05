@@ -592,6 +592,100 @@ static int run_battle_limb_resolve(void) {
     }
 }
 
+static void emit_tri(gpu_t *g, uint32_t op_col, uint32_t p0, uint32_t p1, uint32_t p2) {
+    uint32_t pkt[4] = {op_col, p0, p1, p2};
+    unsigned i;
+    for (i = 0; i < 4; ++i) gpu_gp0(g, pkt[i]);
+}
+
+/* World-map outgoing screen-edge terrain leftovers must be depth-ordered after
+ * the sky dome and distant background terrain (before closer foreground terrain)
+ * in cubic mode, while preserving before_polygon == 0 in classic parity mode. */
+static int run_world_edge_leftover(void) {
+    unsigned pass;
+    uint32_t order_classic = 999, order_cubic = 999;
+    uint32_t saved_dm = 0, saved_tw = 0;
+    for (pass = 0; pass < 2; ++pass) {
+        cpu_t *c = calloc(1, sizeof(*c));
+        gpu_t *g = gpu_create();
+        frame_identity_config_t cfg;
+        frame_blend_t *b = frame_blend_create();
+        unsigned f, li, found = 0;
+
+        memset(&g_ctx, 0, sizeof(g_ctx));
+        memset(&cfg, 0, sizeof(cfg));
+        frame_blend_cubic(b, pass ? 1 : 0);
+        frame_blend_screen(b, 320, 240);
+        cfg.sink = test_sink; cfg.classify = test_classify; cfg.command = test_command;
+        g_ctx.tag = FRAME_IDENTITY_POINTS | 1u;
+        g_ctx.blend = b;
+        frame_identity_start(g, &cfg);
+        gpu_gp1(g, 0x05000000u | (240u << 10));
+
+        for (f = 0; f < 3; ++f) {
+            int16_t dx = (int16_t)(f * 60); /* camera pans left -> world shifts right */
+            uint32_t d0, d1, d2, fg0, fg1, fg2, out0, out1, out2;
+            unsigned k;
+            /* Zero-translation world terrain setup (step = (+60, 0, 0)), with
+             * 16 distinct background anchors so pair_points() finds step_votes >= 8. */
+            set_setup(c, 0.0, 0, 0, 0);
+            for (k = 0; k < 16; ++k)
+                (void)project_v(c, (int16_t)(-300 + (int)k * 31 + dx),
+                                (int16_t)(((k * k * 5 + k * 7) % 83) - 40),
+                                (int16_t)(2048 + (int)k * 29));
+            /* Distant background terrain (Z = 4096). */
+            d0 = project_v(c, (int16_t)(-400 + dx), -200, 4096);
+            d1 = project_v(c, (int16_t)( 400 + dx), -200, 4096);
+            d2 = project_v(c, (int16_t)(   0 + dx),  200, 4096);
+            /* Foreground canyon cliff staying on screen (Z = 1024). */
+            fg0 = project_v(c, (int16_t)(140 + dx), -200, 1024);
+            fg1 = project_v(c, (int16_t)(480 + dx), -200, 1024);
+            fg2 = project_v(c, (int16_t)(320 + dx),  200, 1024);
+            /* Outgoing foreground cliff triangle at right edge (Z = 1024):
+             * on frame 1 (dx=60):  x = 160 + (620*256)/1024 = 315 (visible on screen);
+             * on frame 2 (dx=120): x = 160 + (680*256)/1024 = 330 (off-screen right, culled!). */
+            if (f <= 1) {
+                out0 = project_v(c, (int16_t)(560 + dx), -180, 1024);
+                out1 = project_v(c, (int16_t)(820 + dx), -180, 1024);
+                out2 = project_v(c, (int16_t)(560 + dx),  180, 1024);
+            } else {
+                out0 = out1 = out2 = 0;
+            }
+            gpu_gp0(g, 0xe1000200u);
+            gpu_gp0(g, 0xe200001fu);
+            /* P[0]: Sky dome (2D quad, drawn first). */
+            emit_quad(g, 0x28ff8040u, pack_xy(0, 0), pack_xy(320, 0), pack_xy(0, 120), pack_xy(320, 120));
+            /* P[1]: Distant background terrain (Z = 4096). */
+            emit_tri(g, 0x20408040u, d0, d1, d2);
+            /* P[2]: Foreground canyon cliff (Z = 1024). */
+            emit_tri(g, 0x20604020u, fg0, fg1, fg2);
+            /* P[3] (frames 0..1): Outgoing foreground cliff at right edge (Z = 1024). */
+            if (f <= 1) emit_tri(g, 0x20805030u, out0, out1, out2);
+            emit_swap(g, f, 2);
+        }
+        for (li = 0; li < frame_blend_leftovers(b); ++li) {
+            uint32_t words[12], dm = 0, tw = 0;
+            if (!frame_blend_leftover(b, li, 1, 2, words)) continue;
+            if ((words[0] & 0xffffffu) == 0x805030u) {
+                uint32_t ord = frame_blend_leftover_order(b, li, &dm, &tw);
+                if (!pass) order_classic = ord;
+                else { order_cubic = ord; saved_dm = dm; saved_tw = tw; }
+                found = 1;
+            }
+        }
+        frame_identity_stop();
+        frame_blend_destroy(b); free(g); free(c);
+        if (!found) {
+            printf("world-edge-leftover: pass=%u missing outgoing leftover\n", pass);
+            return 1;
+        }
+    }
+    printf("world-edge-leftover: classic=%u cubic=%u dm=%08x tw=%08x\n",
+           order_classic, order_cubic, saved_dm, saved_tw);
+    return (order_classic == 0 && order_cubic == 2 &&
+            saved_dm == 0xe1000200u && saved_tw == 0xe200001fu) ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
     if (!strcmp(argv[1], "bracket-repeats")) return run_bracket_repeats();
@@ -602,5 +696,6 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "skeleton-secondary")) return run_skeleton_secondary();
     if (!strcmp(argv[1], "battle-hud-fx")) return run_battle_hud_fx();
     if (!strcmp(argv[1], "battle-limb-resolve")) return run_battle_limb_resolve();
+    if (!strcmp(argv[1], "world-edge-leftover")) return run_world_edge_leftover();
     return 2;
 }

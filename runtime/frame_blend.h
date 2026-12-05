@@ -177,6 +177,12 @@ unsigned frame_blend_leftover(const frame_blend_t *, unsigned index, uint32_t nu
  * depth until they leave the screen, as frame_blend_precise does. */
 unsigned frame_blend_leftover_precise(const frame_blend_t *, unsigned index, uint32_t num, uint32_t den,
                                      float xy[4][2], float depth[4]);
+/* Polygon index in the current frame before which leftover index should be
+ * drawn: 0 means beneath the whole frame; > 0 means right before that
+ * polygon (depth-ordered outgoing world-map terrain). If draw_mode /
+ * texture_window are non-NULL, writes the leftover's saved GP0(E1) / GP0(E2). */
+uint32_t frame_blend_leftover_order(const frame_blend_t *, unsigned index,
+                                    uint32_t *draw_mode, uint32_t *texture_window);
 void frame_blend_screen(frame_blend_t *, int32_t width, int32_t height);
 
 /* Move every corner on a straight line in view space, as before runs turned

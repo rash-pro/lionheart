@@ -438,11 +438,11 @@ static uint64_t smooth_pictures;
 static cpu_t *smooth_cpu;
 static void smooth_present(cpu_t *c) {
     int whole = host_input_fast() || boosters.speed_boost || (fast && !headless_run);
-    if (!whole) host_frame_present_speculate(c);
 #ifdef FF8_VULKAN
     if (host_display_smoothing()) {
         if (c != smooth_cpu) { smooth_cpu = c; host_display_park(1); host_display_smooth(smooth_draw, c); host_display_park(0); }
         host_display_smooth_vblank(!!(gpu_status(c->hw->gpu) & (1u << 20)), whole);
+        if (!whole) host_frame_present_speculate(c);
         host_present(host_frame_present_gpu());
         if (host_display_presenting()) return;
         host_display_tick();
@@ -451,6 +451,7 @@ static void smooth_present(cpu_t *c) {
         return;
     }
 #endif
+    if (!whole) host_frame_present_speculate(c);
     /* Without a window to pace by, every VBlank is drawn on the guest's own
      * timeline; fast-forward shows the game as it is. */
     host_present(host_frame_present_draw(c, 0, whole));
