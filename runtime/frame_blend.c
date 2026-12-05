@@ -739,7 +739,7 @@ static void motion_build_cubic(motion_t *mo, const motion_t *prev_mo, const doub
         double qa[4], qb[4];
         turn_by(mo->turn, 1.0 / 3.0, qa);
         turn_by(mo->turn, 2.0 / 3.0, qb);
-        if (have_prev) {
+        if (have_prev && prev_mo->relative == mo->relative) {
             double axis_dot = prev_mo->turn[1] * mo->turn[1] +
                               prev_mo->turn[2] * mo->turn[2] +
                               prev_mo->turn[3] * mo->turn[3];
@@ -1367,6 +1367,151 @@ static void resolve(frame_blend_t *b, kept_t *cur) {
             ++b->info.corners_resolved;
         }
     }
+    /* Enhanced battle disambiguation (cubic mode only): on small articulated
+     * PS1 character models (e.g. Squall jumping/slashing), front/back vertices
+     * of the same rigid bone often project onto the same integer pixel while
+     * standing 2..4 px apart in the previous frame. Leaving them ambiguous pins
+     * half the character at t=1 while adjacent limbs interpolate, splitting the
+     * body. Resolve any tight same-bone (or tight seam) cluster by choosing the
+     * candidate closest in 3D to the polygon's other linked corners. */
+    if (b->cubic && (cur->tag & 0xffffu) == 3u) {
+        unsigned pass;
+        for (pass = 0; pass < 2; ++pass) {
+            for (i = 0; i < cur->polygon_count; ++i) {
+                frame_identity_polygon_t *q = &cur->polygons[i];
+                const kept_t *at, *before;
+                unsigned age = 2, ambiguous = 0, d;
+                int32_t pref_run = -1;
+                for (c = 0; c < q->corners; ++c) {
+                    if (q->state[c] == FRAME_IDENTITY_AMBIGUOUS || q->state[c] == FRAME_IDENTITY_UNPAIRED) ++ambiguous;
+                    else if (q->state[c] == FRAME_IDENTITY_LINKED) age = q->age[c];
+                }
+                if (!ambiguous) continue;
+                if (age > 1) {
+                    /* All corners ambiguous: pick age 1 (battle default) or 0
+                     * where every corner has a paired projection. */
+                    unsigned try_a;
+                    for (try_a = 1; try_a <= 2; ++try_a) {
+                        unsigned cand_age = try_a == 1 ? 1u : 0u;
+                        const kept_t *ka = kept_at(b, cand_age), *kb = kept_at(b, cand_age + 1u);
+                        unsigned ok = 0;
+                        if (!ka->valid || !kb->valid || ka->number != kb->number + 1) continue;
+                        for (c = 0; c < q->corners; ++c) {
+                            for (k = 0; k < ka->projection_count; ++k) {
+                                if (ka->projections[k].sxy == q->xy[c] && ka->projections[k].previous >= 0) {
+                                    ++ok;
+                                    break;
+                                }
+                            }
+                        }
+                        if (ok == q->corners) { age = cand_age; break; }
+                    }
+                }
+                if (age > 1) continue;
+                at = kept_at(b, age); before = kept_at(b, age + 1u);
+                if (!at->valid || !before->valid || at->number != before->number + 1) continue;
+                for (d = 0; d < q->corners; ++d) {
+                    if (q->state[d] == FRAME_IDENTITY_LINKED && q->age[d] == age && q->projection[d] >= 0 &&
+                        (size_t)q->projection[d] < at->projection_count) {
+                        pref_run = (int32_t)at->projections[q->projection[d]].run;
+                        break;
+                    }
+                }
+                if (pref_run < 0) {
+                    /* All corners are ambiguous/unpaired (e.g. a blade or hair
+                     * polygon overlapping an explosion): find the unique paired
+                     * bone run that contains every corner of this polygon. */
+                    int32_t found_run = -1;
+                    int multi = 0;
+                    for (k = 0; k < at->projection_count && !multi; ++k) {
+                        const frame_identity_projection_t *p = &at->projections[k];
+                        unsigned all_ok = 1;
+                        if (p->sxy != q->xy[0] || p->previous < 0 ||
+                            (size_t)p->previous >= before->projection_count) continue;
+                        if ((int32_t)p->run == found_run) continue;
+                        for (d = 1; d < q->corners && all_ok; ++d) {
+                            size_t k2;
+                            all_ok = 0;
+                            for (k2 = 0; k2 < at->projection_count; ++k2) {
+                                const frame_identity_projection_t *p2 = &at->projections[k2];
+                                if (p2->sxy == q->xy[d] && p2->run == p->run && p2->previous >= 0 &&
+                                    (size_t)p2->previous < before->projection_count) {
+                                    all_ok = 1;
+                                    break;
+                                }
+                            }
+                        }
+                        if (all_ok) {
+                            if (found_run < 0) found_run = (int32_t)p->run;
+                            else multi = 1;
+                        }
+                    }
+                    if (found_run >= 0 && !multi) pref_run = found_run;
+                }
+                for (c = 0; c < q->corners; ++c) {
+                    int32_t chosen = -1;
+                    int64_t best_dist = INT64_MAX;
+                    int minx = INT32_MAX, maxx = INT32_MIN, miny = INT32_MAX, maxy = INT32_MIN;
+                    unsigned found_n = 0;
+                    int use_pref;
+                    if (q->state[c] != FRAME_IDENTITY_AMBIGUOUS && q->state[c] != FRAME_IDENTITY_UNPAIRED) continue;
+                    /* For UNPAIRED corners (e.g. an unpaired fireball vertex
+                     * colliding on-screen with Squall's gunblade/head), ONLY
+                     * recover via the polygon's own paired bone run (pref_run). */
+                    for (use_pref = (pref_run >= 0 ? 1 : 0);
+                         use_pref >= (q->state[c] == FRAME_IDENTITY_UNPAIRED ? 1 : 0) && chosen < 0; --use_pref) {
+                        minx = INT32_MAX; maxx = INT32_MIN; miny = INT32_MAX; maxy = INT32_MIN;
+                        found_n = 0;
+                        best_dist = INT64_MAX;
+                        for (k = 0; k < at->projection_count; ++k) {
+                            const frame_identity_projection_t *p = &at->projections[k];
+                            uint32_t psxy;
+                            int px, py;
+                            if (p->sxy != q->xy[c] || p->previous < 0 ||
+                                (size_t)p->previous >= before->projection_count) continue;
+                            if (use_pref && (int32_t)p->run != pref_run) continue;
+                            psxy = before->projections[p->previous].sxy;
+                            px = low(psxy); py = high(psxy);
+                            if (px < minx) minx = px;
+                            if (px > maxx) maxx = px;
+                            if (py < miny) miny = py;
+                            if (py > maxy) maxy = py;
+                            ++found_n;
+                        }
+                        if (!found_n || maxx - minx > (use_pref ? 6 : 4) || maxy - miny > (use_pref ? 6 : 4)) continue;
+                        for (k = 0; k < at->projection_count; ++k) {
+                            const frame_identity_projection_t *p = &at->projections[k];
+                            int64_t dist = 0;
+                            unsigned refs = 0;
+                            if (p->sxy != q->xy[c] || p->previous < 0 ||
+                                (size_t)p->previous >= before->projection_count) continue;
+                            if (use_pref && (int32_t)p->run != pref_run) continue;
+                            for (d = 0; d < q->corners; ++d) {
+                                const frame_identity_projection_t *r;
+                                unsigned a;
+                                if (d == c || q->state[d] != FRAME_IDENTITY_LINKED || q->age[d] != age ||
+                                    q->projection[d] < 0 || (size_t)q->projection[d] >= at->projection_count) continue;
+                                r = &at->projections[q->projection[d]];
+                                for (a = 0; a < 3; ++a) {
+                                    int64_t diff = (p->run == r->run)
+                                        ? ((int64_t)p->input[a] - r->input[a])
+                                        : ((int64_t)p->view[a] - r->view[a]);
+                                    dist += diff * diff;
+                                }
+                                ++refs;
+                            }
+                            if (!refs) { chosen = (int32_t)k; break; }
+                            if (dist < best_dist) { best_dist = dist; chosen = (int32_t)k; }
+                        }
+                    }
+                    if (chosen < 0) continue;
+                    q->state[c] = FRAME_IDENTITY_LINKED; q->age[c] = (uint8_t)age; q->projection[c] = chosen;
+                    if (pref_run < 0) pref_run = (int32_t)at->projections[chosen].run;
+                    ++b->info.corners_resolved;
+                }
+            }
+        }
+    }
 }
 
 /* The packets of a frame's polygons, by serial; older ones are dropped. */
@@ -1508,7 +1653,11 @@ static int battle_ahead(const kept_t *at, const kept_t *from, const int32_t *run
     if (mo->kind != MOTION_TURN) return 0;
     so = &from->setups[from->runs[o->run].setup];
     sp = &at->setups[at->runs[cur_run].setup];
-    if (sp->shift != so->shift || sp->lm != so->lm || near_plane(o->view, so)) return 0;
+    if (sp->shift != so->shift || sp->lm != so->lm) return 0;
+    {
+        int64_t z0 = so->shift ? o->view[2] : asr(o->view[2], 12);
+        if (z0 <= 16) return 0;
+    }
     for (x = 0; x < 3; ++x) in[x] = (double)o->input[x];
     for (x = 0; x < 3; ++x)
         out[x] = mo->m[1][x][0] * in[0] + mo->m[1][x][1] * in[1] + mo->m[1][x][2] * in[2];
@@ -1529,6 +1678,21 @@ static int battle_ahead(const kept_t *at, const kept_t *from, const int32_t *run
         low(v->sxy[1]) < 0 || low(v->sxy[1]) >= sw ||
         high(v->sxy[1]) < 0 || high(v->sxy[1]) >= sh - 12)
         *frustum = 1;
+    /* Keep the leftover off-screen trajectory valid as long as view0 is in
+     * front of the camera; if view1 crosses behind the camera (z1 <= 16),
+     * extrapolate along the screen edge instead of flipping sign. */
+    {
+        int64_t z1 = sp->shift ? view1[2] : asr(view1[2], 12);
+        if (z1 <= 16) {
+            int64_t z0 = so->shift ? o->view[2] : asr(o->view[2], 12);
+            double scale = (double)(z0 - 16) / (double)(z0 - z1);
+            if (scale < 0.0) scale = 0.0;
+            if (scale > 1.0) scale = 1.0;
+            for (x = 0; x < 3; ++x)
+                v->view[1][x] = (int32_t)(o->view[x] + (view1[x] - o->view[x]) * scale);
+            v->sxy[1] = frame_blend_project(v->view[1], sp->ofx, sp->ofy, sp->h, sp->shift, sp->lm);
+        }
+    }
     return 1;
 }
 
@@ -1544,7 +1708,26 @@ static int leftovers(frame_blend_t *b, kept_t *cur) {
     if (prev->polygon_count) memset(b->continued, 0, prev->polygon_count);
     for (i = 0; i < cur->polygon_count; ++i) {
         int32_t r = predecessor(b, &cur->polygons[i]);
-        if (r >= 0) b->continued[r] = 1;
+        if (r >= 0) {
+            int pinned_edge = 0;
+            if (is_battle_cubic && !(cur->polygons[i].opcode & 2) && b->corners[i][0] >= 0) {
+                if (b->hidden[i]) {
+                    /* A battle polygon that grew >= 512px tall in cur is
+                     * skipped by the PS1 GPU (hidden), so its visible prev
+                     * predecessor must still emit a moving beneath leftover. */
+                    pinned_edge = 1;
+                } else {
+                    int any_pin = 0, near_edge = 0;
+                    for (c = 0; c < cur->polygons[i].corners; ++c) {
+                        int x = low(cur->polygons[i].xy[c]), y = high(cur->polygons[i].xy[c]);
+                        if (b->vertices[b->corners[i][c]].pinned) any_pin = 1;
+                        if (x <= 8 || x >= b->screen[0] - 8 || y <= 8 || y >= b->screen[1] - 24) near_edge = 1;
+                    }
+                    if (any_pin && near_edge) pinned_edge = 1;
+                }
+            }
+            if (!pinned_edge) b->continued[r] = 1;
+        }
     }
     /* Where each projection of the two frames before stands a game frame
      * later, and for runs of points moved by a step, the setup they stand
@@ -1724,7 +1907,8 @@ static void battle_aux_plan(frame_blend_t *b, const kept_t *cur, const kept_t *p
     uint8_t *used;
     if (!cur->polygon_count) return;
     memset(b->aux, 0, cur->polygon_count * sizeof(*b->aux));
-    if (!b->cubic || (cur->tag & 0xffffu) != 3u || !prev->valid || prev->number + 1 != cur->number ||
+    if (!b->cubic || (cur->tag & 0xffffu) != 3u ||
+        !prev->valid || prev->number + 1 != cur->number ||
         cur->reason != FRAME_BLEND_KEPT || !prev->polygon_count)
         return;
     used = calloc(prev->polygon_count, 1);
@@ -1803,18 +1987,18 @@ static void battle_aux_plan(frame_blend_t *b, const kept_t *cur, const kept_t *p
             if (!is_tex && qmaxy >= b->screen[1] - 80 && (qmaxx - qminx) >= 60 && (qmaxy - qminy) >= 32)
                 continue;
         }
-        /* 2. Semi-transparent unlinked battle FX: ribbon strip-shift, particle
-         * centroid cluster matching, and residual FX classification for Vulkan
-         * optical flow (never dimming steady spells to 25%!). */
-        if ((q->opcode & 2) && !b->hidden[i]) {
-            int qcx = 0, qcy = 0, qrad = 0, best_j = -1, second_d = 10000, best_d = 33;
-            int ribbon_j = -1;
+        /* 2. Semi-transparent unlinked 2D battle FX particles: only match small
+         * isolated 2D sprites/particles (!three_d, radius <= 40) with matching
+         * size/color/UV and rigid translation. Never run strip-shift ribbon
+         * heuristics or centroid matching on 3D FX meshes (swirling GF clouds,
+         * lightning) or full-width 2D scanline wipes, which scrambles them. */
+        if (!three_d && (q->opcode & 2) && !b->hidden[i]) {
+            int qcx = 0, qcy = 0, qrad = 0, best_j = -1, second_d = 10000, best_d = 25;
+            int is_tex = (q->opcode & 4) != 0;
             /* 15-bit direct-color framebuffer feedback quads (e.g. battle-entry
-             * radial zoom swirl strips, tpage depth >= 2) must NEVER be shifted
-             * individually by strip-shift/particle matching (that opens vertical
-             * barcode seams between adjacent feedback strips). Leave their
-             * geometry exact and route them to Component C optical-flow morphing. */
-            if ((q->opcode & 4) && cur->coloured[i] && (((cur->pages[i] >> 7) & 3u) >= 2u)) {
+             * radial zoom swirl strips, tpage depth >= 2) stay exact and go to
+             * Component C optical-flow morphing instead of particle shifting. */
+            if (is_tex && cur->coloured[i] && (((cur->pages[i] >> 7) & 3u) >= 2u)) {
                 b->aux[i].kind = AUX_FX_FLASH;
                 b->aux[i].corners = (uint8_t)q->corners;
                 continue;
@@ -1825,47 +2009,47 @@ static void battle_aux_plan(frame_blend_t *b, const kept_t *cur, const kept_t *p
                 int d = abs(low(q->xy[c]) - qcx) + abs(high(q->xy[c]) - qcy);
                 if (d > qrad) qrad = d;
             }
-            for (j = 0; j < prev->polygon_count; ++j) {
-                const frame_identity_polygon_t *r = &prev->polygons[j];
-                int rcx = 0, rcy = 0, rrad = 0, d, shared = 0;
-                unsigned a2;
-                if (used[j] || r->opcode != q->opcode || r->corners != q->corners) continue;
-                if ((q->opcode & 4) && cur->coloured[i] && prev->coloured[j]) {
-                    if (cur->pages[i] != prev->pages[j]) continue;
-                    if (!same_tex_uv_clut(cur->packets[i], prev->packets[j], q->opcode, q->corners)) continue;
+            if (qrad > 0 && qrad <= 40) {
+                for (j = 0; j < prev->polygon_count; ++j) {
+                    const frame_identity_polygon_t *r = &prev->polygons[j];
+                    int rcx = 0, rcy = 0, rrad = 0, d;
+                    int dx, dy, rigid;
+                    if (used[j] || r->opcode != q->opcode || r->corners != q->corners) continue;
+                    if (!cur->coloured[i] || !prev->coloured[j]) continue;
+                    if (is_tex) {
+                        if (cur->pages[i] != prev->pages[j]) continue;
+                        if (!same_tex_uv_clut(cur->packets[i], prev->packets[j], q->opcode, q->corners)) continue;
+                    } else {
+                        if (memcmp(cur->colours[i], prev->colours[j], sizeof(cur->colours[i])) != 0) continue;
+                    }
+                    for (c = 0; c < r->corners; ++c) { rcx += low(r->xy[c]); rcy += high(r->xy[c]); }
+                    rcx /= (int)r->corners; rcy /= (int)r->corners;
+                    for (c = 0; c < r->corners; ++c) {
+                        int rd = abs(low(r->xy[c]) - rcx) + abs(high(r->xy[c]) - rcy);
+                        if (rd > rrad) rrad = rd;
+                    }
+                    if (abs(qrad - rrad) > 4) continue;
+                    dx = qcx - rcx; dy = qcy - rcy;
+                    d = abs(dx) > abs(dy) ? abs(dx) : abs(dy);
+                    if (d <= 0 || d >= best_d) continue;
+                    rigid = 1;
+                    for (c = 0; c < q->corners && rigid; ++c) {
+                        int cdx = (low(q->xy[c]) - low(r->xy[c])) - dx;
+                        int cdy = (high(q->xy[c]) - high(r->xy[c])) - dy;
+                        if (abs(cdx) > 4 || abs(cdy) > 4) rigid = 0;
+                    }
+                    if (!rigid) continue;
+                    if (d < best_d) { second_d = best_d; best_d = d; best_j = (int)j; }
+                    else if (d < second_d) second_d = d;
                 }
-                /* Ribbon strip-shift check: 2 corners of q lie within 4px of 2 corners of r. */
-                if (q->corners == 4 && ribbon_j < 0) {
-                    for (c = 0; c < 4; ++c)
-                        for (a2 = 0; a2 < 4; ++a2)
-                            if (abs(low(q->xy[c]) - low(r->xy[a2])) <= 4 &&
-                                abs(high(q->xy[c]) - high(r->xy[a2])) <= 4) { ++shared; break; }
-                    if (shared == 2) ribbon_j = (int)j;
-                }
-                for (c = 0; c < r->corners; ++c) { rcx += low(r->xy[c]); rcy += high(r->xy[c]); }
-                rcx /= (int)r->corners; rcy /= (int)r->corners;
-                for (c = 0; c < r->corners; ++c) {
-                    int rd = abs(low(r->xy[c]) - rcx) + abs(high(r->xy[c]) - rcy);
-                    if (rd > rrad) rrad = rd;
-                }
-                if (qrad > 0 && rrad > 0 && (qrad > rrad * 2 + 6 || rrad > qrad * 2 + 6)) continue;
-                d = abs(qcx - rcx) > abs(qcy - rcy) ? abs(qcx - rcx) : abs(qcy - rcy);
-                if (d > 0 && d < best_d) { second_d = best_d; best_d = d; best_j = (int)j; }
-                else if (d > 0 && d < second_d) second_d = d;
             }
-            if (ribbon_j >= 0) {
-                used[ribbon_j] = 1;
-                b->aux[i].kind = AUX_FX_RIBBON;
-                b->aux[i].corners = (uint8_t)q->corners;
-                memcpy(b->aux[i].xy0, prev->polygons[ribbon_j].xy, sizeof(b->aux[i].xy0));
-                memcpy(b->aux[i].xy1, q->xy, sizeof(b->aux[i].xy1));
-            } else if (best_j >= 0 && best_d * 2 <= second_d + 2) {
+            if (best_j >= 0 && best_d * 2 <= second_d + 2) {
                 used[best_j] = 1;
                 b->aux[i].kind = AUX_FX_PARTICLE;
                 b->aux[i].corners = (uint8_t)q->corners;
                 memcpy(b->aux[i].xy0, prev->polygons[best_j].xy, sizeof(b->aux[i].xy0));
                 memcpy(b->aux[i].xy1, q->xy, sizeof(b->aux[i].xy1));
-            } else if (cur->coloured[i]) {
+            } else if (cur->coloured[i] && qrad <= 120) {
                 b->aux[i].kind = AUX_FX_FLASH;
                 b->aux[i].corners = (uint8_t)q->corners;
             }
@@ -1963,11 +2147,13 @@ int frame_blend_add(frame_blend_t *b, const frame_identity_frame_t *f) {
                 memcpy(w->neighbours, keep.neighbours, sizeof(w->neighbours));
             } else if (!w->pinned && (abs(low(w->sxy[0]) - low(v[c].sxy[0])) > 1 ||
                                       abs(high(w->sxy[0]) - high(v[c].sxy[0])) > 1)) {
-                if (b->cubic && cur->stepped) {
-                    /* On the world map, foreground cliffs and background terrain
-                     * often project onto the same integer pixel (x, y) while
-                     * moving at different depths. Give the second depth its own
-                     * vertex instead of pinning and freezing the terrain mesh! */
+                if (b->cubic && (cur->stepped || (cur->tag & 0xffffu) == 3u)) {
+                    /* On the world map (foreground cliffs over background) and
+                     * in battle (overlapping articulated character limbs/faces),
+                     * two distinct vertices often project onto the same integer
+                     * pixel (x, y) while moving along different paths. Give the
+                     * second vertex its own entry instead of pinning and
+                     * freezing/splitting the mesh! */
                     if (!grow((void **)&b->vertices, &b->vertex_capacity, b->vertex_count + 1, sizeof(*b->vertices))) {
                         cur->valid = 0; return 0;
                     }
@@ -1993,11 +2179,75 @@ int frame_blend_add(frame_blend_t *b, const frame_identity_frame_t *f) {
     follow(b, cur);
     /* A polygon with corners held and corners that move far would stretch:
      * hold it whole, and with it every position of its surface it shares, until
-     * none is left. On the world map (cur->stepped in cubic mode), bound the
-     * spread to one hop so a single screen-edge vertex never freezes 500+
-     * connected terrain triangles across half the screen during camera turns. */
-    {
-        unsigned contagion_pass = 0;
+     * none is left. In cubic mode on the world map (cur->stepped) and in battle
+     * (mode 3), first let any isolated pinned vertex follow its moving
+     * neighbours, then run one synchronous (non-cascading) contagion pass so a
+     * single unpaired vertex can never freeze 500+ terrain triangles or split
+     * an articulated character weapon/limb in two. */
+    if (b->cubic && (cur->stepped || (cur->tag & 0xffffu) == 3u) && b->vertex_count) {
+        uint8_t *next_pin = calloc(b->vertex_count, 1);
+        /* Recover isolated pinned world-map terrain vertices from their moving
+         * polygon neighbours so turning the camera never leaves torn/frozen
+         * patches in the terrain mesh. */
+        for (i = 0; i < f->polygon_count; ++i) {
+            const frame_identity_polygon_t *q = &cur->polygons[i];
+            unsigned pinned_c = 4, pinned_n = 0, moving_n = 0;
+            if (b->corners[i][0] < 0 || b->hidden[i]) continue;
+            for (c = 0; c < q->corners; ++c) {
+                const vertex_t *w = &b->vertices[b->corners[i][c]];
+                if (w->pinned) { ++pinned_n; pinned_c = c; }
+                else if (!w->floating) ++moving_n;
+            }
+            if (pinned_n == 1 && moving_n >= 2) {
+                vertex_t *w = &b->vertices[b->corners[i][pinned_c]];
+                unsigned k;
+                w->sxy[1] = q->xy[pinned_c];
+                for (c = 0; c < q->corners; ++c) {
+                    if (c == pinned_c) continue;
+                    for (k = 0; k < w->neighbour_count && w->neighbours[k] != b->corners[i][c]; ++k) {}
+                    if (k == w->neighbour_count && k < 12) w->neighbours[w->neighbour_count++] = b->corners[i][c];
+                }
+            }
+        }
+        for (i = 0; i < b->vertex_count; ++i) {
+            vertex_t *w = &b->vertices[i];
+            int32_t mx = 0, my = 0;
+            unsigned k, good_n = 0;
+            if (!w->pinned || w->neighbour_count < 2) continue;
+            for (k = 0; k < w->neighbour_count; ++k) {
+                const vertex_t *n = &b->vertices[w->neighbours[k]];
+                if (n->pinned || n->floating) continue;
+                mx += low(n->sxy[1]) - low(n->sxy[0]);
+                my += high(n->sxy[1]) - high(n->sxy[0]);
+                ++good_n;
+            }
+            if (good_n >= 2) {
+                mx /= (int32_t)good_n; my /= (int32_t)good_n;
+                w->floating = 1; w->pinned = 0; w->run = -1;
+                w->sxy[0] = (uint32_t)(uint16_t)(low(w->sxy[1]) - mx) |
+                            (uint32_t)(uint16_t)(high(w->sxy[1]) - my) << 16;
+            }
+        }
+        if (next_pin) {
+            for (i = 0; i < f->polygon_count; ++i) {
+                const frame_identity_polygon_t *q = &cur->polygons[i];
+                unsigned held = 0, far = 0;
+                if (b->corners[i][0] < 0 || b->hidden[i]) continue;
+                for (c = 0; c < q->corners; ++c) {
+                    const vertex_t *w = &b->vertices[b->corners[i][c]];
+                    if (w->pinned) ++held;
+                    else if (abs(low(w->sxy[1]) - low(w->sxy[0])) > FRAME_BLEND_STRETCH ||
+                             abs(high(w->sxy[1]) - high(w->sxy[0])) > FRAME_BLEND_STRETCH) ++far;
+                }
+                if (!held || !far) continue;
+                for (c = 0; c < q->corners; ++c) next_pin[b->corners[i][c]] = 1;
+            }
+            for (i = 0; i < b->vertex_count; ++i)
+                if (next_pin[i]) { b->vertices[i].pinned = 1; b->vertices[i].floating = 0; }
+            free(next_pin);
+            follow(b, cur);
+        }
+    } else {
         for (changed = 1; changed;) {
             changed = 0;
             for (i = 0; i < f->polygon_count; ++i) {
@@ -2015,7 +2265,6 @@ int frame_blend_add(frame_blend_t *b, const frame_identity_frame_t *f) {
                 changed = 1;
             }
             if (changed) follow(b, cur);
-            if (b->cubic && cur->stepped && ++contagion_pass >= 1) break;
         }
     }
     for (i = 0; i < f->polygon_count; ++i) {
@@ -2206,8 +2455,12 @@ unsigned frame_blend_leftover(const frame_blend_t *b, unsigned index, uint32_t n
         words[k++] = xy[c] = place(b, v, num, den, view);
         if (l->facing) {
             int64_t z = v->shift ? view[2] : asr(view[2], 12);
-            int64_t h = (int64_t)(between((int32_t)v->h[0], (int32_t)v->h[1], num, den) & 65535u);
-            if (h >= saturate(z, 0, 65535) * 2) return 0;
+            if (b->cubic && (kept_seen(b, 0)->tag & 0xffffu) == 3u) {
+                if (z <= 16) return 0;
+            } else {
+                int64_t h = (int64_t)(between((int32_t)v->h[0], (int32_t)v->h[1], num, den) & 65535u);
+                if (h >= saturate(z, 0, 65535) * 2) return 0;
+            }
         }
         if (op & 4) ++k;
     }
@@ -2453,34 +2706,32 @@ int frame_blend_is_residual(const frame_blend_t *b, uint64_t serial) {
     cur = kept_seen(b, 0);
     if (!cur->valid || (cur->tag & 0xffffu) != 3u) return 0;
     q = &cur->polygons[i];
-    /* Cleanly-tracked 2D HUD or ribbons/particles are NOT residual. */
+    /* Never tag 3D projected meshes (characters, bosses, GF storm clouds,
+     * wings, floors) for 2D image-space optical flow: coarse bounding rects
+     * over 3D clouds/actors produce hard rectangular seams and background
+     * ghosting. */
+    if (b->corners[i][0] >= 0) return 0;
+    /* Cleanly-tracked 2D HUD or particles are NOT residual. */
     if (b->cubic && b->aux) {
         if (b->aux[i].kind == AUX_FX_FLASH) return 1;
         if (b->aux[i].kind >= AUX_2D_HUD && b->aux[i].kind <= AUX_FX_PARTICLE) return 0;
     }
-    /* Unlinked or held semi-transparent 3D battle FX polygons go to the
-     * residual layer. Never tag opaque 3D geometry (bosses, characters, floor)
-     * so optical flow never smudges sharp opaque meshes. */
-    if (b->corners[i][0] >= 0) {
-        if (!(q->opcode & 2u)) return 0;
-        for (c = 0; c < q->corners; ++c)
-            if (b->vertices[b->corners[i][c]].pinned) return 1;
-        return 0;
-    }
-    /* Non-projected semi-transparent polygons in battle are CPU FX billboards,
-     * excluding wide untextured bottom-screen battle UI panels. */
+    /* Non-projected semi-transparent 2D battle FX billboards, excluding
+     * bottom-screen battle UI windows and full-screen transition wipes. */
     if (q->opcode & 2u) {
-        if (!(q->opcode & 4u) && b->screen[1] > 0) {
-            int x0 = low(q->xy[0]), x1 = x0, y0 = high(q->xy[0]);
-            for (c = 1; c < q->corners; ++c) {
-                int x = low(q->xy[c]), y = high(q->xy[c]);
-                if (x < x0) x0 = x;
-                if (x > x1) x1 = x;
-                if (y < y0) y0 = y;
-            }
-            if (y0 >= (b->screen[1] * 65) / 100 && (x1 - x0) >= 48) return 0;
+        int x0 = low(q->xy[0]), x1 = x0, y0 = high(q->xy[0]), y1 = y0;
+        for (c = 1; c < q->corners; ++c) {
+            int x = low(q->xy[c]), y = high(q->xy[c]);
+            if (x < x0) x0 = x;
+            if (x > x1) x1 = x;
+            if (y < y0) y0 = y;
+            if (y > y1) y1 = y;
         }
-        return 1;
+        if (!(q->opcode & 4u) && b->screen[1] > 0) {
+            if (y0 >= (b->screen[1] * 65) / 100 && (x1 - x0) >= 48) return 0;
+            if ((x1 - x0) >= 160 && (y1 - y0) <= 4) return 0;
+        }
+        return (x1 - x0) <= 240 && (y1 - y0) <= 180;
     }
     return 0;
 }

@@ -785,7 +785,7 @@ static int32_t nearest_place(const segment_t *g, const frame_identity_polygon_t 
     for (k = 0; k < count; ++k) {
         const frame_identity_projection_t *p = &g->projections[found[k]];
         int64_t near = INT64_MAX;
-        if ((p->match < 0 && p->match != FRAME_IDENTITY_PLACED) || !zero_translation(g, p->run)) return -1;
+        if ((p->match < 0 && p->match != FRAME_IDENTITY_PLACED) || !zero_translation(g, p->run)) continue;
         for (d = 0, refs = 0; d < q->corners; ++d) {
             const frame_identity_projection_t *r;
             int64_t e = 0;
@@ -793,6 +793,7 @@ static int32_t nearest_place(const segment_t *g, const frame_identity_polygon_t 
             if (d == c || q->age[d] != age || q->projection[d] < 0 ||
                 (q->state[d] != FRAME_IDENTITY_LINKED && q->state[d] != FRAME_IDENTITY_EXCLUDED_CORNER)) continue;
             r = &g->projections[q->projection[d]];
+            if (!zero_translation(g, r->run)) continue;
             for (a = 0; a < 3; ++a) e += ((int64_t)p->input[a] - r->input[a]) * ((int64_t)p->input[a] - r->input[a]);
             if (e < near) near = e;
             ++refs;
@@ -802,7 +803,7 @@ static int32_t nearest_place(const segment_t *g, const frame_identity_polygon_t 
         if (near < best) { second = best; best = near; chosen = found[k]; }
         else if (near < second) second = near;
     }
-    return second == INT64_MAX || best * 4 < second ? chosen : -1;
+    return chosen >= 0 && (second == INT64_MAX || best * 4 < second) ? chosen : -1;
 }
 
 static void associate(frame_identity_polygon_t *q, uint32_t drawn_at) {
@@ -882,8 +883,8 @@ static void associate(frame_identity_polygon_t *q, uint32_t drawn_at) {
             int32_t chosen;
             size_t k;
             int several = 0;
-            if (q->state[c] != FRAME_IDENTITY_AMBIGUOUS && q->state[c] != FRAME_IDENTITY_LINKED &&
-                q->state[c] != FRAME_IDENTITY_EXCLUDED_CORNER) continue;
+            if (q->state[c] != FRAME_IDENTITY_AMBIGUOUS && q->state[c] != FRAME_IDENTITY_UNPAIRED &&
+                q->state[c] != FRAME_IDENTITY_LINKED && q->state[c] != FRAME_IDENTITY_EXCLUDED_CORNER) continue;
             for (k = 1; k < count[c]; ++k)
                 if (memcmp(g->projections[found[c][k]].input, g->projections[found[c][0]].input, sizeof(g->projections[0].input)))
                     several = 1;

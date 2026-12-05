@@ -493,6 +493,18 @@ static int run_battle_hud_fx(void) {
         glyph_pkt[7] = pack_xy((int16_t)(184 + f * 4), 223);
         glyph_pkt[8] = 0xdf84u;
         for (k = 0; k < 9; ++k) gpu_gp0(g, glyph_pkt[k]);
+        /* Poly 6: 2px-tall full-width semi-transparent Gouraud battle-entry wipe
+         * scanline (op=3a, x=-320..320, y=10..12): must NEVER be strip-shifted
+         * or routed to residual optical flow (prevents white horizontal stripes). */
+        {
+            uint32_t wipe_pkt[8] = {
+                0x3affffffu, pack_xy(320, 10),
+                0x00505078u, pack_xy((int16_t)(-320 + (int)f * 20), 10),
+                0x00ffffffu, pack_xy(320, 12),
+                0x00505078u, pack_xy((int16_t)(-320 + (int)f * 20), 12)
+            };
+            for (k = 0; k < 8; ++k) gpu_gp0(g, wipe_pkt[k]);
+        }
         emit_swap(g, f, 4);
     }
     base = frame_blend_info(b)->first_polygon;
@@ -504,22 +516,79 @@ static int run_battle_hud_fx(void) {
     res_rib = frame_blend_is_residual(b, base + 2);
     res_flash = frame_blend_is_residual(b, base + 3);
     {
-        uint32_t xy_glyph[4], xy_fb[4];
+        uint32_t xy_glyph[4], xy_fb[4], xy_wipe[4];
         unsigned m_glyph = frame_blend_polygon(b, base + 4, 2, 4, xy_glyph, NULL);
         unsigned m_fb = frame_blend_polygon(b, base + 5, 2, 4, xy_fb, NULL);
+        unsigned m_wipe = frame_blend_polygon(b, base + 6, 2, 4, xy_wipe, NULL);
         int res_fb = frame_blend_is_residual(b, base + 5);
-        printf("battle-hud-fx: bar=%x(x1=%d) cur=%x(x0=%d) rib=%x(x0=%d) flash=%x glyph=%x fb=%x res=%d/%d/%d/%d\n",
+        int res_wipe = frame_blend_is_residual(b, base + 6);
+        printf("battle-hud-fx: bar=%x(x1=%d) cur=%x(x0=%d) rib=%x(x0=%d) flash=%x glyph=%x fb=%x wipe=%x res=%d/%d/%d/%d/%d\n",
                m_bar, (int)(int16_t)(xy_bar[1] & 0xffffu),
                m_cur, (int)(int16_t)(xy_cur[0] & 0xffffu),
                m_rib, (int)(int16_t)(xy_rib[0] & 0xffffu),
-               m_flash, m_glyph, m_fb, res_bar, res_rib, res_flash, res_fb);
+               m_flash, m_glyph, m_fb, m_wipe, res_bar, res_rib, res_flash, res_fb, res_wipe);
         frame_identity_stop();
         frame_blend_destroy(b); free(g); free(c);
         return (m_bar == 0xf && (int16_t)(xy_bar[1] & 0xffffu) == 66 &&
                 m_cur == 0xf && (int16_t)(xy_cur[0] & 0xffffu) == 104 &&
                 m_rib == 0xf && (int16_t)(xy_rib[0] & 0xffffu) == 165 &&
-                m_flash == 0 && m_glyph == 0 && m_fb == 0 &&
-                res_bar == 0 && res_rib == 0 && res_flash == 1 && res_fb == 1) ? 0 : 1;
+                m_flash == 0 && m_glyph == 0 && m_fb == 0 && m_wipe == 0 &&
+                res_bar == 0 && res_rib == 0 && res_flash == 1 && res_fb == 1 && res_wipe == 0) ? 0 : 1;
+    }
+}
+
+/* Articulated battle limb ambiguity + unpaired explosion collision: two vertices
+ * of the same rigid bone projecting to the same pixel on frame 1 (standing 2px
+ * apart on frame 0), plus an unpaired particle colliding at another corner,
+ * must resolve and move cleanly instead of pinning/splitting the character. */
+static int run_battle_limb_resolve(void) {
+    cpu_t *c = calloc(1, sizeof(*c));
+    gpu_t *g = gpu_create();
+    frame_identity_config_t cfg;
+    frame_blend_t *b = frame_blend_create();
+    unsigned f;
+    uint32_t xy_out[4];
+    unsigned mask;
+
+    memset(&g_ctx, 0, sizeof(g_ctx));
+    memset(&cfg, 0, sizeof(cfg));
+    frame_blend_cubic(b, 1);
+    cfg.sink = test_sink; cfg.classify = test_classify; cfg.command = test_command;
+    g_ctx.tag = 3u; g_ctx.blend = b;
+    frame_identity_start(g, &cfg);
+    gpu_gp1(g, 0x05000000u | (240u << 10));
+
+    for (f = 0; f < 2; ++f) {
+        uint32_t v0, v1, v2, v3;
+        /* Rigid bone translating gently (tx=40->0, ty=0->20, tz=512) with
+         * identical model inputs: (0,-20,0) and (0,-20,64) stand 2px apart on
+         * frame 0 (tx=40 -> 180 vs 177) and project to the EXACT same pixel
+         * (160,120) on frame 1 (tx=0, ty=20), forcing FRAME_IDENTITY_AMBIGUOUS. */
+        set_setup(c, 0.0, f == 0 ? 40 : 0, f == 0 ? 0 : 20, 512);
+        v0 = project_v(c, -20, -20, 0);
+        v1 = project_v(c,   0, -20, 0);
+        v2 = project_v(c,  20,  20, 0);
+        v3 = project_v(c, -20,  20, 0);
+        (void)project_v(c, 0, -20, 64);
+        /* Unpaired 1-frame explosion in a DISTINCT setup landing on v2's pixel
+         * (170, 140) on frame 1 -> forces FRAME_IDENTITY_UNPAIRED on v2! */
+        if (f == 1) {
+            set_setup(c, 0.0, 0, 20, 256);
+            (void)project_v(c, 10, 0, 0);
+        }
+        emit_quad(g, 0x28ffffffu, v0, v1, v2, v3);
+        emit_swap(g, f, 4);
+    }
+    mask = frame_blend_polygon(b, frame_blend_info(b)->first_polygon, 2, 4, xy_out, NULL);
+    {
+        uint32_t moving = frame_blend_info(b)->polygons_moving;
+        uint32_t total = frame_blend_info(b)->polygons_3d;
+        uint32_t resolved = frame_blend_info(b)->corners_resolved;
+        printf("battle-limb-resolve: mask=%x moving=%u/%u resolved=%u\n",
+               mask, moving, total, resolved);
+        frame_identity_stop();
+        frame_blend_destroy(b); free(g); free(c);
+        return (mask == 0xf && moving == 1) ? 0 : 1;
     }
 }
 
@@ -532,5 +601,6 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "shadow-lookahead")) return run_shadow_lookahead();
     if (!strcmp(argv[1], "skeleton-secondary")) return run_skeleton_secondary();
     if (!strcmp(argv[1], "battle-hud-fx")) return run_battle_hud_fx();
+    if (!strcmp(argv[1], "battle-limb-resolve")) return run_battle_limb_resolve();
     return 2;
 }

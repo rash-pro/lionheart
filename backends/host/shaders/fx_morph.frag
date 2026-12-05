@@ -38,7 +38,7 @@ void main() {
         return;
     }
 
-    vec2 feather = vec2(pc.inv_w, pc.inv_h) * 3.0;
+    vec2 feather = vec2(pc.inv_w, pc.inv_h) * 8.0;
     float mask = 0.0;
     for (int i = 0; i < 6; ++i) {
         if (i >= count) break;
@@ -54,8 +54,9 @@ void main() {
     vec4 cur_c = texture(cur_img, uv);
     float temporal_diff = length(cur_c.rgb - prev_c.rgb);
 
-    // Keep crisp stationary pixels inside the residual bounding box untouched.
-    float fx_activity = smoothstep(0.015, 0.08, temporal_diff);
+    // Keep crisp stationary pixels untouched AND reject abrupt full-scene cuts
+    // where prev_img and cur_img come from unrelated camera shots.
+    float fx_activity = smoothstep(0.02, 0.10, temporal_diff);
     float w = mask * fx_activity;
     if (w <= 0.001) {
         out_color = base_c;
@@ -69,9 +70,13 @@ void main() {
     vec4 warp_prev = texture(prev_img, clamp(uv - v * pc.alpha, vec2(0.0), vec2(1.0)));
     vec4 warp_cur  = texture(cur_img,  clamp(uv + v * (1.0 - pc.alpha), vec2(0.0), vec2(1.0)));
 
-    // Photometric consistency guard: fall back smoothly to temporal blend on disocclusions.
+    // Photometric consistency guard: fall back smoothly to temporal blend on
+    // disocclusions, and attenuate morphing when base_c already differs from
+    // cur_c (moving 3D geometry behind the FX rect) so we never smear 3D meshes.
     float err = length(warp_prev.rgb - warp_cur.rgb);
     float flow_ok = clamp(conf * (1.0 - err * 1.6), 0.0, 1.0);
+    float bg_moving = smoothstep(0.18, 0.04, length(base_c.rgb - cur_c.rgb));
+    w *= bg_moving;
 
     vec3 blended_cross = mix(prev_c.rgb, cur_c.rgb, pc.alpha);
     vec3 blended_flow  = mix(warp_prev.rgb, warp_cur.rgb, pc.alpha);

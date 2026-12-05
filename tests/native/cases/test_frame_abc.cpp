@@ -46,7 +46,12 @@ LH_TEST(test_skeleton_secondary_motion_applies_inbetween_and_preserves_endpoints
 
 LH_TEST(test_battle_hud_and_fx_tracking_and_residual_classification) {
     auto out = run(t, "battle-hud-fx");
-    LH_CONTAINS(out, "bar=f(x1=66) cur=f(x0=104) rib=f(x0=165) flash=0 glyph=0 fb=0 res=0/0/1/1");
+    LH_CONTAINS(out, "bar=f(x1=66) cur=f(x0=104) rib=f(x0=165) flash=0 glyph=0 fb=0 wipe=0 res=0/0/1/1/0");
+}
+
+LH_TEST(test_battle_limb_ambiguity_and_unpaired_overlap_resolve_without_splitting) {
+    auto out = run(t, "battle-limb-resolve");
+    LH_CONTAINS(out, "battle-limb-resolve: mask=f moving=1/1");
 }
 
 LH_TEST(test_vulkan_fx_optical_flow_shaders_exist_and_compile) {

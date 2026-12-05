@@ -558,7 +558,8 @@ static void replay(frame_present_t *p, at_t *at, size_t until, int all) {
     int whole = !at || at->num >= at->den;
     const frame_blend_info_t *info = frame_blend_info(p->blend);
     uint64_t fx_frame_id = (p->enhanced && p->have_mark && info) ? info->number : 0;
-    int fx_is_cut = (!p->enhanced || !p->have_mark || !info || info->reason != FRAME_BLEND_KEPT) ? 1 : 0;
+    int fx_is_cut = (!p->enhanced || !p->have_mark || !info || info->reason != FRAME_BLEND_KEPT ||
+                     (info->polygons_3d >= 8 && info->polygons_moving * 4 < info->polygons_3d)) ? 1 : 0;
     if (p->renderer.between) p->renderer.between(p->renderer.context, !whole && !p->consumed);
     if (p->fx_cb) {
         float alpha = (!at || at->den == 0 || whole || p->consumed) ? 1.0f : (float)at->num / (float)at->den;
