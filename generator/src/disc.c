@@ -17,11 +17,18 @@ static int is_space(char c)
     return c == ' ' || (c >= '\t' && c <= '\r') || (c >= '\x1c' && c <= '\x1f');
 }
 
-static const char *cue_track_path(lhg_ctx *ctx, lhg_arena *arena, const char *cue_path)
+/* Returns the BIN path and sets the INDEX 01 start sector, as the host and runtime read it. */
+static const char *cue_track_path(lhg_ctx *ctx, lhg_arena *arena, const char *cue_path, uint32_t *index)
 {
     size_t size;
     const char *text = (const char *)lhg_read_file(ctx, cue_path, &size);
     const char *end = text + size;
+    const char *path = NULL;
+    int found_index = 0;
+    /* Editors on Windows may save the sheet with a UTF-8 byte order mark. */
+    if (size >= 3 && !memcmp(text, "\xef\xbb\xbf", 3))
+        text += 3;
+    *index = 0;
     for (const char *line = text; line < end;) {
         const char *stop = line;
         while (stop < end && !is_line_break(*stop))
@@ -29,7 +36,7 @@ static const char *cue_track_path(lhg_ctx *ctx, lhg_arena *arena, const char *cu
         const char *at = line;
         while (at < stop && is_space(*at))
             at++;
-        if (stop - at >= 4 && !memcmp(at, "FILE", 4)) {
+        if (!path && stop - at >= 4 && !memcmp(at, "FILE", 4)) {
             const char *open = memchr(line, '"', (size_t)(stop - line));
             if (!open)
                 lhg_fail(ctx, "%s: FILE line has no quoted name", cue_path);
@@ -37,17 +44,28 @@ static const char *cue_track_path(lhg_ctx *ctx, lhg_arena *arena, const char *cu
             if (!close)
                 close = stop;
             const char *parent = lhg_parent_directory(arena, cue_path);
-            return lhg_join_path(arena, parent, lhg_arena_strdup(arena, open + 1, (size_t)(close - open - 1)));
+            path = lhg_join_path(arena, parent, lhg_arena_strdup(arena, open + 1, (size_t)(close - open - 1)));
+        } else if (!found_index && stop - at >= 5 && !memcmp(at, "INDEX", 5)) {
+            unsigned number, minutes, seconds, frames;
+            const char *copy = lhg_arena_strdup(arena, at, (size_t)(stop - at));
+            if (sscanf(copy, "INDEX %u %u:%u:%u", &number, &minutes, &seconds, &frames) == 4 && number == 1) {
+                if (minutes > 99 || seconds >= 60 || frames >= 75)
+                    lhg_fail(ctx, "%s: invalid INDEX 01 time", cue_path);
+                *index = (minutes * 60 + seconds) * 75 + frames;
+                found_index = 1;
+            }
         }
         line = stop + 1;
     }
-    lhg_fail(ctx, "%s: no FILE line", cue_path);
+    if (!path)
+        lhg_fail(ctx, "%s: no FILE line", cue_path);
+    return path;
 }
 
 /* Returns the user bytes actually present in a sector; a short final sector is tolerated. */
 static size_t read_sector(lhg_disc *disc, uint32_t lba, uint8_t sector[USER_SECTOR])
 {
-    lhg_file_seek(disc->ctx, disc->bin, (int64_t)lba * RAW_SECTOR, SEEK_SET);
+    lhg_file_seek(disc->ctx, disc->bin, ((int64_t)disc->index + lba) * RAW_SECTOR, SEEK_SET);
     uint8_t raw[RAW_SECTOR];
     size_t got = fread(raw, 1, RAW_SECTOR, disc->bin);
     if (got <= DATA_OFFSET)
@@ -155,9 +173,12 @@ void lhg_disc_open(lhg_disc *disc, lhg_arena *arena, const char *cue_path)
     memset(disc, 0, sizeof *disc);
     disc->ctx = arena->ctx;
     disc->arena = arena;
-    const char *bin_path = cue_track_path(disc->ctx, arena, cue_path);
+    const char *bin_path = cue_track_path(disc->ctx, arena, cue_path, &disc->index);
     disc->bin = lhg_file_open(disc->ctx, bin_path, "rb");
-    disc->bin_size = lhg_file_size(disc->ctx, disc->bin);
+    /* Sizes count from the track start, so a pregap kept in the BIN is not part of the disc. */
+    disc->bin_size = lhg_file_size(disc->ctx, disc->bin) - (int64_t)disc->index * RAW_SECTOR;
+    if (disc->bin_size <= 0)
+        lhg_fail(disc->ctx, "%s: truncated disc image", cue_path);
     /* Sector 16 holds the volume descriptor; its root record is at offset 156. */
     uint8_t sector[USER_SECTOR];
     size_t available = read_sector(disc, 16, sector);
