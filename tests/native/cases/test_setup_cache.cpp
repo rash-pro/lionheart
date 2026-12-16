@@ -82,6 +82,30 @@ LH_TEST(disc_rules) {
     LH_CONTAINS(r.err, "unsupported disc EXE identity");
 }
 
+// The player accepts these sheets (test_disc_validation), so the generator must read them too.
+LH_TEST_P(cue_sheet_forms, std::vector<std::string>({"bom", "pregap"})) {
+    Fixture f(t);
+    auto bin = t.temp() / "disc1.bin";
+    std::string sheet = "FILE \"disc1.bin\" BINARY\n TRACK 01 MODE2/2352\n INDEX 01 00:00:00\n";
+    if (p == "bom") sheet = "\xef\xbb\xbf" + sheet;
+    else {
+        lh::write_file(bin, std::string(150 * 2352, '\0') + lh::read_file(bin));
+        sheet = "FILE \"disc1.bin\" BINARY\n TRACK 01 MODE2/2352\n INDEX 00 00:00:00\n INDEX 01 00:02:00\n";
+    }
+    lh::write_file(f.cues[0], sheet);
+    f.good(false);
+    f.good(true);
+}
+
+LH_TEST(cue_index_outside_image) {
+    Fixture f(t);
+    lh::write_file(f.cues[0], "FILE \"disc1.bin\" BINARY\n TRACK 01 MODE2/2352\n INDEX 01 10:00:00\n");
+    auto r = f.run();
+    LH_CHECK(r.rc != 0);
+    LH_CONTAINS(r.err, "truncated disc image");
+    LH_CHECK(!lh::fs::exists(f.out / "setup-cache.native"));
+}
+
 LH_TEST_P(output_invalidation, std::vector<std::string>({"changed", "truncated", "missing"})) {
     Fixture f(t);
     f.good(false);

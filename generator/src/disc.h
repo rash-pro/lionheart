@@ -20,6 +20,8 @@ typedef struct {
     lhg_ctx *ctx;
     lhg_arena *arena;
     FILE *bin;
+    /* First sector of the track in the BIN (the cue sheet's INDEX 01). */
+    uint32_t index;
     int64_t bin_size;
     lhg_iso_record root;
     lhg_disc_file *files;
