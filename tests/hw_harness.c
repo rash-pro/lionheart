@@ -296,6 +296,28 @@ static void pal_timing(void) {
     assert(c->hw->vblanks - before >= 59 && c->hw->vblanks - before <= 60);
 }
 
+/* 60000 NTSC frames fill 1001 seconds and 50 PAL frames one. Starting the video clock that many times earlier must
+ * change no deadline: the counts stand for 2.5 hours, 11 days, 2.2 years and 104 days, 1.5 years. */
+static void long_session(void) {
+    static const uint32_t periods[2][4] = {{0, 9, 1000, 70000}, {0, 1, 9000000, 50000000}};
+    static uint64_t times[1200];
+    for (unsigned pal = 0; pal < 2; ++pal) for (unsigned p = 0; p < 4; ++p) {
+        uint64_t start;
+        hw_write(c, 0x1f801814, 4, pal ? 0x08000000 : 0x08000008);
+        hw_write(c, 0x1f801814, 4, pal ? 0x08000008 : 0x08000000);
+        start = c->hw->video_start;
+        assert(start == c->hw->now);
+        c->hw->video_start -= (uint64_t)HW_CPU_HZ * (pal ? 1 : 1001) * periods[pal][p];
+        for (unsigned i = 0; i < 1200; ++i) {
+            uint64_t time;
+            advance(c->hw->next_video - c->cycles);
+            time = (c->hw->now - start) << 10 | c->hw->line << 1 | (unsigned)c->hw->vblank;
+            if (!p) times[i] = time;
+            assert(time == times[i]);
+        }
+    }
+}
+
 static void timer_modes(void) {
     for (unsigned mode = 0; mode < 4; ++mode) {
         while (c->hw->hblank) advance(c->hw->next_video - c->cycles);
@@ -510,6 +532,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[1], "kernel_ram_threads_branch")) { thread_branch = 1; kernel_ram_threads(); }
     else if (!strcmp(argv[1], "timers")) timers();
     else if (!strcmp(argv[1], "pal_timing")) pal_timing();
+    else if (!strcmp(argv[1], "long_session")) long_session();
     else if (!strcmp(argv[1], "timer_modes")) timer_modes();
     else if (!strcmp(argv[1], "wait_event")) wait_event();
     else if (!strcmp(argv[1], "bios_pad")) bios_pad();

@@ -1,7 +1,7 @@
 // Synthetic controller/kernel tests; no copyrighted game data required.
 #include "lh_test.h"
 
-static const char *const kCases[] = {"pending_sr", "masked_deadlines", "scheduler", "dma_irq_deadline", "cd", "dma", "cd_status", "no_disc", "disc_swap", "gpu_dma", "events", "kernel_ram_chains", "kernel_ram_threads", "kernel_ram_threads_syscall", "kernel_ram_threads_branch", "timers", "pal_timing", "timer_modes", "wait_event", "bios_pad", "misc"};
+static const char *const kCases[] = {"pending_sr", "masked_deadlines", "scheduler", "dma_irq_deadline", "cd", "dma", "cd_status", "no_disc", "disc_swap", "gpu_dma", "events", "kernel_ram_chains", "kernel_ram_threads", "kernel_ram_threads_syscall", "kernel_ram_threads_branch", "timers", "pal_timing", "long_session", "timer_modes", "wait_event", "bios_pad", "misc"};
 
 LH_TEST_P(test_hardware, kCases) {
     std::string raw;

@@ -931,6 +931,7 @@ tests/test_hw.py::test_hardware[kernel_ram_threads_syscall]	standard	pass
 tests/test_hw.py::test_hardware[kernel_ram_threads_branch]	standard	pass	
 tests/test_hw.py::test_hardware[timers]	standard	pass	
 tests/test_hw.py::test_hardware[pal_timing]	standard	pass	
+tests/test_hw.py::test_hardware[long_session]	standard	pass	
 tests/test_hw.py::test_hardware[timer_modes]	standard	pass	
 tests/test_hw.py::test_hardware[wait_event]	standard	pass	
 tests/test_hw.py::test_hardware[bios_pad]	standard	pass	

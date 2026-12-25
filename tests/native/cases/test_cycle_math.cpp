@@ -10,7 +10,8 @@
 __extension__ typedef unsigned __int128 uint128;
 
 LH_TEST(test_cycle_reciprocals) {
-    const std::array<uint64_t, 8> divisors = {263, 314, 526, 628, 62800, 63120000, 33868800, 33868800ull * 1001};
+    const std::array<uint64_t, 10> divisors = {263, 314, 526, 628, 157, 6575, 33868800, 33868800ull * 1001,
+                                              84672, 3531528};
     const auto lib = t.library("ratios");
     const auto ratio = lib.fn<uint64_t(uint64_t, unsigned)>("ratio");
     const auto product = lib.fn<uint64_t(uint64_t, uint64_t)>("product");

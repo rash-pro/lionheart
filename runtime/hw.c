@@ -60,19 +60,25 @@ static inline void record(cpu_t *c, uint32_t address, unsigned width, uint32_t v
     record_access(c, address, width, value, write);
 }
 
+/* Quarters of a line per cycle, in lowest terms: 60000 * 263 * 4 / (HW_CPU_HZ * 1001) and 50 * 314 * 4 / HW_CPU_HZ.
+ * The products below then fit 64 bits for years of guest time. Unreduced, NTSC passes them after 2.4 hours. */
+enum { NTSC_QUARTERS = 6575, NTSC_CYCLES = 3531528, PAL_QUARTERS = 157, PAL_CYCLES = 84672 };
+typedef char lowest_terms[(uint64_t)HW_CPU_HZ * 1001 * NTSC_QUARTERS == UINT64_C(60000) * 263 * 4 * NTSC_CYCLES &&
+                          (uint64_t)HW_CPU_HZ * PAL_QUARTERS == UINT64_C(50) * 314 * 4 * PAL_CYCLES ? 1 : -1];
+
 static uint64_t video_time(struct hw *h, uint64_t edge) {
     /* HBlank starts at 3/4 line. Keep a rational clock across every edge. */
     uint64_t quarters = (edge / 2) * 4 + (edge & 1 ? 4 : 3);
-    if (h->video_pal) return h->video_start + CYCLE_DIV(cycle_mul(quarters, HW_CPU_HZ), (50u * 314u * 4u));
-    return h->video_start + CYCLE_DIV(cycle_mul(quarters, (uint64_t)HW_CPU_HZ * 1001), (60000u * 263u * 4u));
+    if (h->video_pal) return h->video_start + CYCLE_DIV(cycle_mul(quarters, PAL_CYCLES), PAL_QUARTERS);
+    return h->video_start + CYCLE_DIV(cycle_mul(quarters, NTSC_CYCLES), NTSC_QUARTERS);
 }
 
 static uint64_t video_position(cpu_t *c) {
     struct hw *h = c->hw;
     uint64_t elapsed = h->now - h->video_start;
     uint64_t quarters = h->video_pal ?
-        CYCLE_DIV(cycle_mul(elapsed, 50 * 314 * 4), HW_CPU_HZ) :
-        CYCLE_DIV(cycle_mul(elapsed, 60000 * 263 * 4), (uint64_t)HW_CPU_HZ * 1001);
+        CYCLE_DIV(cycle_mul(elapsed, PAL_QUARTERS), PAL_CYCLES) :
+        CYCLE_DIV(cycle_mul(elapsed, NTSC_QUARTERS), NTSC_CYCLES);
     uint64_t edge = quarters / 4 * 2 + (quarters % 4 >= 3);
     while (video_time(h, edge) <= h->now) ++edge;
     h->line = (unsigned)(edge / 2 - (h->video_pal ? CYCLE_DIV(edge / 2, 314) * 314 : CYCLE_DIV(edge / 2, 263) * 263));
