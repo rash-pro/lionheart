@@ -214,7 +214,7 @@ cpu_t *savestate_read(const cpu_t *old, const char *path, savestate_identity_t *
     if (io->failed) goto fail;
     if (memcmp(id.build,wanted->build,64) || id.exe != wanted->exe ||
         (id.modes & ~SAVESTATE_MODE_BOOSTERS_TAINTED) != (wanted->modes & ~SAVESTATE_MODE_BOOSTERS_TAINTED)) {
-        snprintf(error,error_size,"save state belongs to a different build, EXE, or feature mode"); goto fail;
+        snprintf(error,error_size,"made by a different build, game or mode"); goto fail;
     }
     if (id.disc > 4) goto fail;
     c = malloc(sizeof(*c));
