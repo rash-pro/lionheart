@@ -223,6 +223,15 @@ struct Backend {
         if ((s->window&0x3ff)!=0) return effect_source(tx,ty,256,256);
         return effect_source(tx+u0,ty+v0,w ? w : 1u,h ? h : 1u);
     }
+    // With true color the renderer draws feedback itself, with the native truncation in its shader. Marks what
+    // such a draw covers. Blends without a texture over a feedback picture take part in it too.
+    bool feedback(const gpu_raster_t *s,gpu_paint_t p,bool texture,int x,int y,int w,int h) {
+        if (!texture && (!effect_pages || p.textured || !p.semi)) return false;
+        int l=std::max(x,s->left), r=std::min(x+w,s->right+1), t=std::max(y,s->top), b=std::min(y+h,s->bottom+1);
+        if (r<=l || b<=t) return false;
+        if (texture) effect(unsigned(l),unsigned(t),unsigned(r-l),unsigned(b-t),true);
+        return texture || effect_source(unsigned(l),unsigned(t),unsigned(r-l),unsigned(b-t));
+    }
     std::vector<HostMovies::Patch> movie_patches;
     std::shared_ptr<const HostMovies::Frame> movie_frame;
     BufferHandle movie_buffer;
@@ -533,7 +542,7 @@ Vertex vertex(gpu_vertex_t v) {
     return {float(v.x),float(v.y),1.0f,unsigned(v.r)|(unsigned(v.g)<<8)|(unsigned(v.b)<<16),
             uint16_t(v.u),uint16_t(v.v)};
 }
-void state(gpu_raster_t *s, gpu_paint_t p, PrimitiveType type) {
+void state(gpu_raster_t *s, gpu_paint_t p, PrimitiveType type, bool feedback=false) {
     auto &r=*backend->renderer;
     backend->begin(); backend->uploads();
     static const TextureMode modes[]={TextureMode::Palette4bpp,TextureMode::Palette8bpp,TextureMode::ABGR1555,TextureMode::ABGR1555};
@@ -541,6 +550,9 @@ void state(gpu_raster_t *s, gpu_paint_t p, PrimitiveType type) {
     r.set_texture_mode(p.textured ? modes[(s->mode>>7)&3] : TextureMode::None);
     r.set_semi_transparent(p.semi ? blends[(s->mode>>5)&3] : SemiTransparentMode::None);
     r.set_texture_color_modulate(p.textured && !p.raw);
+    // A plain copy adds nothing up: it keeps its 8 bits.
+    r.set_color_cut(!feedback || (p.raw && !p.semi) ? ColorCut::None :
+                    p.dither && !(p.textured && p.raw) && (s->mode&512) ? ColorCut::Dithered : ColorCut::Plain);
     r.set_texture_offset((s->mode&15)*64,((s->mode>>4)&1)*256);
     r.set_palette_offset((p.clut&63)*16,(p.clut>>6)&511);
     unsigned mx=(s->window&31)*8, my=((s->window>>5)&31)*8;
@@ -975,7 +987,8 @@ extern "C" void __wrap_gpu_raster_triangle(gpu_raster_t *s,gpu_vertex_t a,gpu_ve
     CpuTimer timer;
     unsigned u0=unsigned(std::min({a.u,b.u,c.u})), u1=unsigned(std::max({a.u,b.u,c.u}));
     unsigned v0=unsigned(std::min({a.v,b.v,c.v})), v1=unsigned(std::max({a.v,b.v,c.v}));
-    if (backend->effect_texture(s,p,u0,v0,u1-u0,v1-v0)) {
+    bool texture=backend->effect_texture(s,p,u0,v0,u1-u0,v1-v0);
+    if (texture && !options.true_color) {
         fresh_texture(s,p);
         { SoftTimer soft; __real_gpu_raster_triangle(s,a,b,c,p); }
         dirty_bounds(s,std::min({a.x,b.x,c.x}),std::min({a.y,b.y,c.y}),
@@ -983,6 +996,8 @@ extern "C" void __wrap_gpu_raster_triangle(gpu_raster_t *s,gpu_vertex_t a,gpu_ve
             std::max({a.y,b.y,c.y})-std::min({a.y,b.y,c.y})+1,true);
         return;
     }
+    bool feedback=backend->feedback(s,p,texture,std::min({a.x,b.x,c.x}),std::min({a.y,b.y,c.y}),
+        std::max({a.x,b.x,c.x})-std::min({a.x,b.x,c.x})+1,std::max({a.y,b.y,c.y})-std::min({a.y,b.y,c.y})+1);
     gpu_work("triangle",[&] {
     if (std::max({a.x,b.x,c.x})-std::min({a.x,b.x,c.x})<1024 && std::max({a.y,b.y,c.y})-std::min({a.y,b.y,c.y})<512) {
         Vertex v[]={vertex(a),vertex(b),vertex(c)};
@@ -1034,7 +1049,7 @@ extern "C" void __wrap_gpu_raster_triangle(gpu_raster_t *s,gpu_vertex_t a,gpu_ve
             if (decision.suppress_ps1_triangle) return;
             if (decision.flush_pending_hd_models) flush_pending_hd_models(*backend);
         }
-        state(s,p,PrimitiveType::Polygon);
+        state(s,p,PrimitiveType::Polygon,feedback);
         // A replaced texture is found by, and its filter taps are kept on, the
         // texels this polygon covers: battle text is drawn as polygons, and the
         // whole page would name no glyph and let taps reach a neighbouring one.
@@ -1062,12 +1077,14 @@ extern "C" void __wrap_gpu_raster_triangle(gpu_raster_t *s,gpu_vertex_t a,gpu_ve
 extern "C" void __wrap_gpu_raster_rectangle(gpu_raster_t *s,gpu_vertex_t a,int w,int h,gpu_paint_t p) {
     if (!active(s)) { __real_gpu_raster_rectangle(s,a,w,h,p); return; }
     CpuTimer timer;
-    if (w>0 && h>0 && backend->effect_texture(s,p,unsigned(a.u),unsigned(a.v),unsigned(w),unsigned(h))) {
+    bool texture=w>0 && h>0 && backend->effect_texture(s,p,unsigned(a.u),unsigned(a.v),unsigned(w),unsigned(h));
+    if (texture && !options.true_color) {
         fresh_texture(s,p);
         { SoftTimer soft; __real_gpu_raster_rectangle(s,a,w,h,p); }
         dirty_bounds(s,a.x,a.y,w,h,true);
         return;
     }
+    bool feedback=backend->feedback(s,p,texture,a.x,a.y,w,h);
     if (backend->effect_pages && !p.textured && !p.semi && !(s->mask&2) && w>0 && h>0) {
         int l=std::max(a.x,s->left), r=std::min(a.x+w,s->right+1);
         int t=std::max(a.y,s->top), b=std::min(a.y+h,s->bottom+1);
@@ -1078,7 +1095,7 @@ extern "C" void __wrap_gpu_raster_rectangle(gpu_raster_t *s,gpu_vertex_t a,int w
     if (w>0 && h>0) {
         if (hd_models_registry.has_any_active() && hd_scene.should_flush_for_rect(a.x,a.y,w,h))
             flush_pending_hd_models(*backend);
-        state(s,p,PrimitiveType::Sprite);
+        state(s,p,PrimitiveType::Sprite,feedback);
         Vertex v[4]={vertex(a),vertex(a),vertex(a),vertex(a)};
         v[1].x+=w; v[2].y+=h; v[3].x+=w; v[3].y+=h;
         for (auto &vert:v) {
@@ -1184,13 +1201,14 @@ extern "C" void __wrap_gpu_raster_fill(gpu_raster_t *s,int x,int y,int w,int h,u
 extern "C" void __wrap_gpu_raster_copy(gpu_raster_t *s,int sx,int sy,int dx,int dy,int w,int h) {
     if (!active(s)) { __real_gpu_raster_copy(s,sx,sy,dx,dy,w,h); return; }
     CpuTimer timer;
-    bool capture=!options.true_color && (s->mask&1) && s->display_w>0 && s->display_h>0 && w==s->display_w && h==s->display_h;
+    bool capture=(s->mask&1) && s->display_w>0 && s->display_h>0 && w==s->display_w && h==s->display_h;
     bool effect=capture || backend->effect_source(unsigned(sx),unsigned(sy),unsigned(w),unsigned(h));
     bool overlap=sx<dx+w && dx<sx+w && sy<dy+h && dy<sy+h;
     // Copies preserve presentation pixels even when their source was once used
     // for feedback. Only the initial capture and feedback color operations need
     // native truncation; HUD background save/restore must retain scaled detail.
-    bool native=capture || overlap || sx+w>1024 || dx+w>1024 || sy+h>512 || dy+h>512;
+    // With true color the capture stays scaled too: the shader truncates.
+    bool native=(capture && !options.true_color) || overlap || sx+w>1024 || dx+w>1024 || sy+h>512 || dy+h>512;
     gpu_work("copy",[&] {
     if (!native) {
         backend->begin(); backend->uploads();

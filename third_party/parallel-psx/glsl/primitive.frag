@@ -94,10 +94,13 @@ void main()
 	if (opacity < 0.5)
 		discard;
 
-	vec3 shaded = color.rgb * vColor.rgb * (255.0 / 128.0);
+	vec3 shaded = shade(vec4(color.rgb, NNColor.a));
 	FragColor = vec4(shaded, NNColor.a + vColor.a);
 #else
 	FragColor = vColor;
+	if (cuts_colors())
+		// A GPU may pass vColor in 16-bit floats, up to 0.062 of 255 too low: 0x50 would lose a whole step.
+		FragColor.rgb = cut_to_15_bits(vColor.rgb * 255.0 + 0.0625, true) / 255.0;
 #endif
 
 	// Quantize explicitly: UNORM attachment conversion may choose either adjacent

@@ -107,3 +107,14 @@ no block's status and no render pass changed since, which would do nothing (`FBA
 `Renderer::set_texture_memo`, the atlas' `generation` counting those changes). It is off unless a host turns it
 on; Lionheart turns it on with smooth motion, which draws the same commands many times. Original project changes
 under MIT.
+
+## Colors of feedback draws
+
+`Renderer::set_color_cut` makes the next draws use the PS1's 15-bit arithmetic in the primitive shaders: the texel,
+the shaded color with its dithering, and the quarter of an additive blend are cut, at the resolution of the target.
+A host with 8 bits for each color sets it for a picture that the game draws over itself many times, which would
+otherwise turn white. The vertex parameters therefore reach the shaders without a texture too.
+
+The picture below an average is multiplied by 127/255, so that every driver halves its 8 bits downwards, and a color
+without a texture gets a sixteenth before the cut, as a GPU may pass it in 16-bit floats, a little too low. Original project
+changes under MIT.

@@ -28,10 +28,10 @@ void main()
 
 	vec4 color = NNColor;
 
-	vec3 shaded = color.rgb * vColor.rgb * (255.0 / 128.0);
+	vec3 shaded = shade(color);
 	float blend_amt = NNColor.a;
 #else
-	vec3 shaded = vColor.rgb;
+	vec3 shaded = cuts_colors() ? cut_to_15_bits(vColor.rgb * 255.0 + 0.0625, true) / 255.0 : vColor.rgb;
 	const float blend_amt = 1.0;
 #endif
 

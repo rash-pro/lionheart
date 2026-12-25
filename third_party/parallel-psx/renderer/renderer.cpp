@@ -1612,6 +1612,10 @@ void Renderer::build_attribs(BufferVertex *output, const Vertex *vertices, unsig
 	if (hd_texture_index == HdTextureHandle::make_none()) {
 		// This flag says skip hd textures
 		param = param | 0x200;
+		if (render_state.color_cut != ColorCut::None) {
+			param |= render_state.color_cut == ColorCut::Dithered ? 0x30 : 0x10;
+			if (render_state.semi_transparent == SemiTransparentMode::AddQuarter) param |= 0x40;
+		}
 	}
 
 	for (unsigned i = 0; i < count; i++)
@@ -2140,6 +2144,7 @@ void Renderer::render_opaque_primitives()
 	cmd->set_depth_compare(VK_COMPARE_OP_LESS);
 	cmd->set_vertex_attrib(0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0);
 	cmd->set_vertex_attrib(1, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(BufferVertex, color));
+	cmd->set_vertex_attrib(3, 0, VK_FORMAT_R16G16B16A16_SINT, offsetof(BufferVertex, pal_x));
 	cmd->set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
 
 	dispatch(vertices, scissors);
@@ -2889,7 +2894,9 @@ void Renderer::semi_transparent_set_state(const SemiTransparentState &state)
 		}
 		else
 		{
-			static const float rgba[4] = { 0.5f, 0.5f, 0.5f, 0.5f };
+			// Alpha is the factor of the picture below. Drivers round a half of its 8 bits up or down; 127 of 255
+			// always rounds down, as the PS1 does, so a picture averaged with itself many times does not creep up.
+			static const float rgba[4] = { 0.5f, 0.5f, 0.5f, 127.0f / 255.0f };
 			cmd->set_specialization_constant(SpecConstIndex_TransMode, TransMode::SemiTrans);
 			cmd->set_program(textured);
 			cmd->set_blend_enable(true);

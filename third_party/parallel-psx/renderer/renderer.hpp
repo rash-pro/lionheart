@@ -36,6 +36,13 @@ enum class SemiTransparentMode
 	AddQuarter
 };
 
+enum class ColorCut
+{
+	None,
+	Plain,
+	Dithered
+};
+
 enum class PrimitiveType
 {
 	Sprite,
@@ -137,6 +144,7 @@ public:
 		bool dither_native_resolution = false;
 		bool force_mask_bit = false;
 		bool texture_color_modulate = false;
+		ColorCut color_cut = ColorCut::None;
 		bool mask_test = false;
 		bool display_on = false;
 		bool adaptive_smoothing = true;
@@ -324,6 +332,12 @@ public:
 	inline void set_texture_color_modulate(bool enable)
 	{
 		render_state.texture_color_modulate = enable;
+	}
+
+	// Whether the next draws cut their colors to 15 bits like the PS1, for a host that keeps 8 bits of each.
+	inline void set_color_cut(ColorCut cut)
+	{
+		render_state.color_cut = cut;
 	}
 
 	inline void set_UV_limits(uint16_t min_u, uint16_t min_v, uint16_t max_u, uint16_t max_v)

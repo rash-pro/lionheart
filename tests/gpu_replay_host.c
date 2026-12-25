@@ -187,6 +187,52 @@ static void display_contracts(gpu_t *soft,gpu_t *vk,int true_color) {
     memset(soft,0,sizeof(*soft)); memset(vk,0,sizeof(*vk)); reset(soft); reset(vk);
     if (!host_gpu_resume(vk)) ++errors;
 }
+static double brightness(const uint8_t *rgb,int w,int h) {
+    double sum=0;
+    for (int i=0;i<w*h*3;++i) sum+=rgb[i];
+    return sum/(w*h*3);
+}
+// The swirl before a battle: each picture is the last one drawn over a copy of itself, a little larger and brighter,
+// and then darkened a little. What 15-bit colors cut off each time keeps it from turning white or black.
+static void feedback_contract(gpu_t *soft,gpu_t *vk,int true_color) {
+    static uint8_t expected[320*224*3];
+    gpu_t *both[]={soft,vk};
+    const uint8_t *rgb; int w,h,sw,sh;
+    for (unsigned blend=0;blend<4;blend+=3) {
+        for (unsigned i=0;i<2;++i) for (int n=0;n<24;++n) {
+            gpu_t *g=both[i];
+            int from=n&1?0:320, to=320-from;
+            gpu_gp1(g,0x08000001); gpu_gp1(g,0x05000000|(unsigned)from); gpu_gp1(g,0x03000000);
+            gpu_gp1(g,0x06000000|608|(3168u<<12)); gpu_gp1(g,0x07000000|16|(240u<<10));
+            gpu_gp0(g,0xe6000000); gpu_gp0(g,0xe2000000); gpu_gp0(g,0xe5000000);
+            gpu_gp0(g,0xe3000000); gpu_gp0(g,0xe407ffff); gpu_gp0(g,0xe1000400);
+            for (int y=0;!n && y<224;y+=32) for (int x=0;x<320;x+=32)
+                rectangle(g,from+x,y,32,32,((uint32_t)(24+x/4)|(uint32_t)(24+y/3)<<8|(uint32_t)(16+(x^y)/4)<<16)&0xf8f8f8,0);
+            gpu_gp0(g,0xe6000001); // the copy sets the mask bit, so what is drawn from it blends
+            gpu_gp0(g,0x80000000); gpu_gp0(g,xy(from,0)); gpu_gp0(g,xy(to,0)); gpu_gp0(g,xy(320,224));
+            gpu_gp0(g,0xe3000000|(unsigned)to); gpu_gp0(g,0xe4000000|(223u<<10)|(unsigned)(to+319));
+            for (int y=0;y<224;y+=32) for (int x=0;x<320;x+=32) {
+                int left=from+5+x*31/32, right=left+31, top=3+y*31/32, page=left/64;
+                unsigned mode=0x700|blend<<5|(unsigned)page;
+                gpu_gp0(g,0xe1000000|mode); gpu_gp0(g,0x2e000000|(blend?0x707070:0x989898));
+                gpu_gp0(g,xy(to+x,y)); gpu_gp0(g,xy(left-page*64,0)|(uint32_t)top<<8);
+                gpu_gp0(g,xy(to+x+32,y)); gpu_gp0(g,mode<<16|(uint32_t)(top<<8|(right-page*64)));
+                gpu_gp0(g,xy(to+x,y+32)); gpu_gp0(g,(uint32_t)((top+31)<<8|(left-page*64)));
+                gpu_gp0(g,xy(to+x+32,y+32)); gpu_gp0(g,(uint32_t)((top+31)<<8|(right-page*64)));
+            }
+            gpu_gp0(g,0xe1000640); // subtracts, with dithering
+            gpu_gp0(g,0x3a070707); gpu_gp0(g,xy(to,0)); gpu_gp0(g,0x070707); gpu_gp0(g,xy(to+320,0));
+            gpu_gp0(g,0); gpu_gp0(g,xy(to,224)); gpu_gp0(g,0); gpu_gp0(g,xy(to+320,224));
+            gpu_gp1(g,0x05000000|(unsigned)to);
+        }
+        if (!host_display_rgb(soft,expected,sizeof(expected),&w,&h) || w!=320 || h!=224 ||
+            !host_gpu_rgb(vk,&rgb,&sw,&sh) || sw!=w*scale || sh!=h*scale) { ++errors; return; }
+        double a=brightness(expected,w,h), b=brightness(rgb,sw,sh);
+        if (fabs(a-b)>(true_color?15:3)) { fprintf(stderr,"feedback brightness blend=%u expected=%.1f actual=%.1f\n",blend,a,b); ++errors; }
+    }
+    memset(soft,0,sizeof(*soft)); memset(vk,0,sizeof(*vk)); reset(soft); reset(vk);
+    if (!host_gpu_resume(vk)) ++errors;
+}
 static int replay_main(int argc,char **argv) {
     FILE *f=NULL;
     gpu_t *soft=gpu_create(),*vk=gpu_create();
@@ -263,6 +309,7 @@ static int replay_main(int argc,char **argv) {
 #endif
     clock_gettime(CLOCK_MONOTONIC,&start);
     if (synthetic) {
+        if (!asynchronous) feedback_contract(soft,vk,argc>5?atoi(argv[5]):0);
         display_contracts(soft,vk,argc>5?atoi(argv[5]):0);
         scene(soft); scene(vk);
         if (shutdown) { host_gpu_stop(); free(soft); free(vk); puts("{\"shutdown\":\"pass\"}"); return 0; }
