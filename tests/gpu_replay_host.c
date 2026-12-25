@@ -228,7 +228,7 @@ static void feedback_contract(gpu_t *soft,gpu_t *vk,int true_color) {
         if (!host_display_rgb(soft,expected,sizeof(expected),&w,&h) || w!=320 || h!=224 ||
             !host_gpu_rgb(vk,&rgb,&sw,&sh) || sw!=w*scale || sh!=h*scale) { ++errors; return; }
         double a=brightness(expected,w,h), b=brightness(rgb,sw,sh);
-        if (fabs(a-b)>(true_color?15:3)) { fprintf(stderr,"feedback brightness blend=%u expected=%.1f actual=%.1f\n",blend,a,b); ++errors; }
+        if (fabs(a-b)>(true_color?12:3)) { fprintf(stderr,"feedback brightness blend=%u expected=%.1f actual=%.1f\n",blend,a,b); ++errors; }
     }
     memset(soft,0,sizeof(*soft)); memset(vk,0,sizeof(*vk)); reset(soft); reset(vk);
     if (!host_gpu_resume(vk)) ++errors;

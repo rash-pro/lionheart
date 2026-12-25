@@ -17,7 +17,8 @@ static std::array<unsigned,3> pixel(const lh::oracle::PngImage &image, unsigned 
 }
 struct Mode { std::string id; int scale, color, msaa; };
 static const Mode reference_modes[]={{"1-0-1",1,0,1},{"2-0-1",2,0,1},{"3-0-1",3,0,1},{"4-0-1",4,0,1},
-    {"5-0-1",5,0,1},{"6-0-1",6,0,1},{"7-0-1",7,0,1},{"8-0-1",8,0,1},{"4-1-4",4,1,4},{"1-1-1",1,1,1},{"1-0-4",1,0,4}};
+    {"5-0-1",5,0,1},{"6-0-1",6,0,1},{"7-0-1",7,0,1},{"8-0-1",8,0,1},{"1-1-1",1,1,1},{"2-1-1",2,1,1},{"3-1-1",3,1,1},{"4-1-1",4,1,1},
+    {"5-1-1",5,1,1},{"6-1-1",6,1,1},{"7-1-1",7,1,1},{"8-1-1",8,1,1},{"1-0-4",1,0,4},{"3-1-4",3,1,4},{"4-1-4",4,1,4},{"6-1-4",6,1,4}};
 LH_TEST_P(test_vulkan_reference_readbacks_and_scaled_scanout,reference_modes) {
     auto binary=lh::vulkan_replay(t), shot=t.temp()/"scanout.png", timing=t.temp()/"timing.csv";
     auto run=t.ok(t.host(binary.string()).args({"--self-test",p.scale,shot,timing,p.color,p.msaa})
@@ -104,7 +105,7 @@ LH_TEST(test_vulkan_synchronization_validation_when_installed) {
     LH_NOT_CONTAINS(run.out+run.err,"SYNC-HAZARD");LH_NOT_CONTAINS(run.out+run.err,"Validation Error");
 }
 struct Scale { std::string id; int scale,msaa; bool mask=false; };
-static const Scale scales[]={{"1-1",1,1},{"4-1",4,1},{"4-4",4,4}};
+static const Scale scales[]={{"1-1",1,1},{"3-1",3,1},{"4-1",4,1},{"5-1",5,1},{"6-1",6,1},{"7-1",7,1},{"3-4",3,4},{"4-4",4,4}};
 static std::vector<Scale> mask_modes() {
     std::vector<Scale> result;
     for(bool mask:{false,true}) for(const auto &m:scales) result.push_back({std::string(mask?"True-":"False-")+m.id,m.scale,m.msaa,mask});

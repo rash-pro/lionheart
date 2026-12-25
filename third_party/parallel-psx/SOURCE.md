@@ -59,6 +59,9 @@ including masked copies. This preserves PS1 bit 15 when a copied framebuffer
 becomes a semitransparent texture. The four corresponding prebuilt SPIR-V
 includes were rebuilt offline with the installed `glslc`.
 
+The blit shaders wrap coordinates with a remainder instead of a bit mask, which holds only for scales that are powers
+of two: at 3, 5, 6 and 7 a copy read and wrote other places. The twelve blit includes were rebuilt.
+
 The host adapter tracks native 15-bit framebuffer feedback through copies and
 textured draws. That logic is outside this vendored directory. These patches
 are original project changes under MIT. No additional upstream, GPL, or
