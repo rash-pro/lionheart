@@ -40,7 +40,10 @@ enum class ColorCut
 {
 	None,
 	Plain,
-	Dithered
+	Dithered,
+	// What these take on average, without their steps. Only for semi-transparent draws that add or subtract.
+	PlainMean,
+	DitheredMean
 };
 
 enum class PrimitiveType
@@ -334,7 +337,7 @@ public:
 		render_state.texture_color_modulate = enable;
 	}
 
-	// Whether the next draws cut their colors to 15 bits like the PS1, for a host that keeps 8 bits of each.
+	// How the next draws cut their colors to 15 bits like the PS1, for a host that keeps 8 bits of each.
 	inline void set_color_cut(ColorCut cut)
 	{
 		render_state.color_cut = cut;

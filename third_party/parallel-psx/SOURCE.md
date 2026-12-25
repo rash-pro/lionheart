@@ -108,7 +108,7 @@ no block's status and no render pass changed since, which would do nothing (`FBA
 on; Lionheart turns it on with smooth motion, which draws the same commands many times. Original project changes
 under MIT.
 
-## Colors of feedback draws
+## Colors of feedback draws and faint light
 
 `Renderer::set_color_cut` makes the next draws use the PS1's 15-bit arithmetic in the primitive shaders: the texel,
 the shaded color with its dithering, and the quarter of an additive blend are cut, at the resolution of the target.
@@ -116,5 +116,10 @@ A host with 8 bits for each color sets it for a picture that the game draws over
 otherwise turn white. The vertex parameters therefore reach the shaders without a texture too.
 
 The picture below an average is multiplied by 127/255, so that every driver halves its 8 bits downwards, and a color
-without a texture gets a sixteenth before the cut, as a GPU may pass it in 16-bit floats, a little too low. Original project
-changes under MIT.
+without a texture gets a sixteenth before the cut, as a GPU may pass it in 16-bit floats, a little too low.
+
+`ColorCut::PlainMean` and `ColorCut::DitheredMean` are for draws that add or take away light: the shaders subtract what
+the cut takes on average, half of a step of 8, or of 32 when a quarter is added, and nothing goes below zero. Many
+faint sheets over each other, such as smoke, then get the PS1's brightness, and their borders vanish, without grain or
+bands. Without dithering less is lost by a texel whose color has no low bits. Replaced textures lose the same;
+the exact cut is never used for them. Original project changes under MIT.

@@ -233,6 +233,81 @@ static void feedback_contract(gpu_t *soft,gpu_t *vk,int true_color) {
     memset(soft,0,sizeof(*soft)); memset(vk,0,sizeof(*vk)); reset(soft); reset(vk);
     if (!host_gpu_resume(vk)) ++errors;
 }
+// Smoke: many faint sheets over each other. The PS1 cuts what each one adds or takes away to 5 bits, a quarter of it
+// again, so the faint border of a sheet does nothing and the sum stays low. True color must get the same brightness
+// and an empty border too, without the grain of the PS1's dithering.
+static void smoke_contract(gpu_t *soft,gpu_t *vk) {
+    static uint8_t expected[128*64*3];
+    static const struct { unsigned blend, op, color; int faint; const char *name; } sheets[]={
+        {3,0x2e,0x454545,1,"dithered quarter"}, {1,0x2e,0x2b2b2b,1,"dithered sum"}, {2,0x2e,0x2b2b2b,1,"dithered difference"},
+        {1,0x7e,0x434343,1,"plain sum"}, {1,0x7e,0x404040,0,"plain sum of halves"}, {1,0x7e,0x808080,0,"own colors"},
+        {3,0x7e,0x505050,1,"plain quarter"}, {3,0x7f,0x808080,1,"quarter of own colors"},
+        {1,0x7a,0x505050,0,"one color"}, {3,0x7a,0x808080,0,"quarter of one color"},
+        {3,0x3a,0x606060,0,"gradient quarter"}, {1,0x3a,0x202020,0,"gradient sum"}, {2,0x3a,0x202020,0,"gradient difference"}};
+    gpu_t *both[]={soft,vk};
+    const uint8_t *rgb; int w,h,sw,sh;
+    for (unsigned n=0;n<sizeof(sheets)/sizeof(*sheets);++n) {
+        unsigned blend=sheets[n].blend, count=sheets[n].op==0x7a?2:blend==3?32:6; // full light of one color adds up fast
+        for (unsigned i=0;i<2;++i) {
+            gpu_t *g=both[i];
+            gpu_gp1(g,0x08000001); gpu_gp1(g,0x05000000); gpu_gp1(g,0x03000000);
+            gpu_gp1(g,0x06000000|608|((608+128*8)<<12)); gpu_gp1(g,0x07000000|16|(80u<<10));
+            gpu_gp0(g,0xe6000000); gpu_gp0(g,0xe2000000); gpu_gp0(g,0xe5000000);
+            gpu_gp0(g,0xe3000000); gpu_gp0(g,0xe407ffff); gpu_gp0(g,0xe1000400);
+            rectangle(g,0,0,128,64,blend==2?0xc0c0c0:0,0);
+            // 32 grays that blend, and sheets of 16x16 texels: 1 to 3 of 31 at the border, up to 31 in the middle.
+            gpu_gp0(g,0xa0000000); gpu_gp0(g,xy(512,300)); gpu_gp0(g,xy(32,1));
+            for (unsigned c=0;c<32;c+=2) gpu_gp0(g,(c*0x421u|0x8000u)|((c+1)*0x421u|0x8000u)<<16);
+            gpu_gp0(g,0xa0000000); gpu_gp0(g,xy(640,256)); gpu_gp0(g,xy(8,16));
+            for (int y=0;y<16;++y) for (int x=0;x<16;x+=4) {
+                uint32_t word=0;
+                for (int k=3;k>=0;--k) {
+                    int edge=x+k<15-x-k?x+k:15-x-k, side=y<15-y?y:15-y;
+                    if (side<edge) edge=side;
+                    word=word<<8|(uint32_t)(edge<3?edge+1:edge*4+(x+k+y)%4);
+                }
+                gpu_gp0(g,word);
+            }
+            unsigned mode=0x69a|blend<<5; // 8-bit texels, dithering
+            gpu_gp0(g,0xe1000000|mode);
+            for (unsigned k=0;k<count;++k) for (int left=8;left<128;left+=33) { // at four places of the dithering
+                int top=16+(int)(k%4);
+                int gradient=sheets[n].op==0x3a; // no texture: from the color to black, the next sheet from black to it
+                uint32_t from=gradient && k%2?0:sheets[n].color, to=from?0:sheets[n].color;
+                gpu_gp0(g,sheets[n].op<<24|from); gpu_gp0(g,xy(left,top));
+                if (gradient) {
+                    gpu_gp0(g,to); gpu_gp0(g,xy(left+16,top)); gpu_gp0(g,from); gpu_gp0(g,xy(left,top+16));
+                    gpu_gp0(g,to); gpu_gp0(g,xy(left+16,top+16)); continue;
+                }
+                if (sheets[n].op==0x7a) continue;
+                gpu_gp0(g,(300u*64+32)<<16);
+                if (sheets[n].op>=0x7e) continue;
+                gpu_gp0(g,xy(left+16,top)); gpu_gp0(g,mode<<16|16); gpu_gp0(g,xy(left,top+16)); gpu_gp0(g,16u<<8);
+                gpu_gp0(g,xy(left+16,top+16)); gpu_gp0(g,16u<<8|16);
+            }
+        }
+        if (!host_display_rgb(soft,expected,sizeof(expected),&w,&h) || w!=128 || h!=64 ||
+            !host_gpu_rgb(vk,&rgb,&sw,&sh) || sw!=w*scale || sh!=h*scale) { fprintf(stderr,"smoke size %dx%d\n",w,h); ++errors; return; }
+        // In the renderer's scale, where 31 is 248: the software picture shows it as 255, and true color keeps what is above.
+        double light=0, want=0; int seam=0, grain=0, base=blend==2?0xc0:0;
+        for (int left=8;left<128;left+=33) for (int y=16;y<35;++y) for (int x=0;x<16;++x) {
+            want+=expected[(y*w+left+x)*3]>>3<<3;
+            for (int dy=0;dy<scale;++dy) for (int dx=0;dx<scale;++dx) {
+                const uint8_t *at=rgb+((y*scale+dy)*sw+(left+x)*scale+dx)*3;
+                int v=at[0];
+                light+=(v>248?248.0:v)/(scale*scale);
+                if ((x==0 || x==15) && abs(v-base)>seam) seam=abs(v-base);
+                if (v!=at[(8-left)*scale*3]) grain=1;
+            }
+        }
+        light/=4*16*19; want/=4*16*19;
+        if (fabs(light-want)>4 || (sheets[n].faint && seam) || grain) {
+            fprintf(stderr,"smoke %s: expected=%.1f actual=%.1f border=%d grain=%d\n",sheets[n].name,want,light,seam,grain); ++errors;
+        }
+    }
+    memset(soft,0,sizeof(*soft)); memset(vk,0,sizeof(*vk)); reset(soft); reset(vk);
+    if (!host_gpu_resume(vk)) ++errors;
+}
 static int replay_main(int argc,char **argv) {
     FILE *f=NULL;
     gpu_t *soft=gpu_create(),*vk=gpu_create();
@@ -310,6 +385,7 @@ static int replay_main(int argc,char **argv) {
     clock_gettime(CLOCK_MONOTONIC,&start);
     if (synthetic) {
         if (!asynchronous) feedback_contract(soft,vk,argc>5?atoi(argv[5]):0);
+        if (!asynchronous && argc>5 && atoi(argv[5])) smoke_contract(soft,vk);
         display_contracts(soft,vk,argc>5?atoi(argv[5]):0);
         scene(soft); scene(vk);
         if (shutdown) { host_gpu_stop(); free(soft); free(vk); puts("{\"shutdown\":\"pass\"}"); return 0; }

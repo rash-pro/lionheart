@@ -542,7 +542,23 @@ Vertex vertex(gpu_vertex_t v) {
     return {float(v.x),float(v.y),1.0f,unsigned(v.r)|(unsigned(v.g)<<8)|(unsigned(v.b)<<16),
             uint16_t(v.u),uint16_t(v.v)};
 }
-void state(gpu_raster_t *s, gpu_paint_t p, PrimitiveType type, bool feedback=false) {
+// How a draw's colors are cut. The PS1 cuts them to 5 bits and an added quarter again. With true color a picture that
+// is drawn over itself needs exactly that, and light that is added or taken away in many faint sheets needs the mean
+// of it. An average adds nothing up, one color for a whole polygon or rectangle has no faint border (the PS1 dithers
+// lines even then), and a texture in its own colors loses nothing unless only a quarter of it is added.
+ColorCut color_cut(const gpu_raster_t *s,gpu_paint_t p,std::initializer_list<gpu_vertex_t> corners,bool feedback) {
+    bool dithered=p.dither && !(p.textured && p.raw) && (s->mode&512);
+    // A plain copy adds nothing up either: it keeps its 8 bits.
+    if (feedback) return p.raw && !p.semi ? ColorCut::None : dithered ? ColorCut::Dithered : ColorCut::Plain;
+    unsigned blend=(s->mode>>5)&3;
+    if (!options.true_color || !p.semi || !blend) return ColorCut::None;
+    if (!p.textured) return p.dither ? ColorCut::DitheredMean : ColorCut::None;
+    if (p.raw) return blend==3 ? ColorCut::PlainMean : ColorCut::None;
+    const gpu_vertex_t &a=*corners.begin();
+    for (const gpu_vertex_t &v:corners) dithered=dithered || v.r!=a.r || v.g!=a.g || v.b!=a.b;
+    return dithered ? ColorCut::DitheredMean : ColorCut::PlainMean;
+}
+void state(gpu_raster_t *s, gpu_paint_t p, PrimitiveType type, std::initializer_list<gpu_vertex_t> corners, bool feedback=false) {
     auto &r=*backend->renderer;
     backend->begin(); backend->uploads();
     static const TextureMode modes[]={TextureMode::Palette4bpp,TextureMode::Palette8bpp,TextureMode::ABGR1555,TextureMode::ABGR1555};
@@ -550,9 +566,7 @@ void state(gpu_raster_t *s, gpu_paint_t p, PrimitiveType type, bool feedback=fal
     r.set_texture_mode(p.textured ? modes[(s->mode>>7)&3] : TextureMode::None);
     r.set_semi_transparent(p.semi ? blends[(s->mode>>5)&3] : SemiTransparentMode::None);
     r.set_texture_color_modulate(p.textured && !p.raw);
-    // A plain copy adds nothing up: it keeps its 8 bits.
-    r.set_color_cut(!feedback || (p.raw && !p.semi) ? ColorCut::None :
-                    p.dither && !(p.textured && p.raw) && (s->mode&512) ? ColorCut::Dithered : ColorCut::Plain);
+    r.set_color_cut(color_cut(s,p,corners,feedback));
     r.set_texture_offset((s->mode&15)*64,((s->mode>>4)&1)*256);
     r.set_palette_offset((p.clut&63)*16,(p.clut>>6)&511);
     unsigned mx=(s->window&31)*8, my=((s->window>>5)&31)*8;
@@ -1049,7 +1063,7 @@ extern "C" void __wrap_gpu_raster_triangle(gpu_raster_t *s,gpu_vertex_t a,gpu_ve
             if (decision.suppress_ps1_triangle) return;
             if (decision.flush_pending_hd_models) flush_pending_hd_models(*backend);
         }
-        state(s,p,PrimitiveType::Polygon,feedback);
+        state(s,p,PrimitiveType::Polygon,{a,b,c},feedback);
         // A replaced texture is found by, and its filter taps are kept on, the
         // texels this polygon covers: battle text is drawn as polygons, and the
         // whole page would name no glyph and let taps reach a neighbouring one.
@@ -1095,7 +1109,7 @@ extern "C" void __wrap_gpu_raster_rectangle(gpu_raster_t *s,gpu_vertex_t a,int w
     if (w>0 && h>0) {
         if (hd_models_registry.has_any_active() && hd_scene.should_flush_for_rect(a.x,a.y,w,h))
             flush_pending_hd_models(*backend);
-        state(s,p,PrimitiveType::Sprite,feedback);
+        state(s,p,PrimitiveType::Sprite,{a},feedback);
         Vertex v[4]={vertex(a),vertex(a),vertex(a),vertex(a)};
         v[1].x+=w; v[2].y+=h; v[3].x+=w; v[3].y+=h;
         for (auto &vert:v) {
@@ -1137,7 +1151,7 @@ extern "C" void __wrap_gpu_raster_line(gpu_raster_t *s,gpu_vertex_t a,gpu_vertex
     gpu_work("line",[&] {
     if (native_pixels()) return;
     if ((!skip || n) && std::abs(b.x-a.x)<1024 && std::abs(b.y-a.y)<512) {
-        state(s,p,PrimitiveType::Polygon);
+        state(s,p,PrimitiveType::Polygon,{a,b});
         Vertex v[]={vertex(a),vertex(b)};
         for (auto &vert:v) { vert.x+=s->shift_x; vert.y+=s->shift_y; }
         if (skip && n) {

@@ -1612,10 +1612,14 @@ void Renderer::build_attribs(BufferVertex *output, const Vertex *vertices, unsig
 	if (hd_texture_index == HdTextureHandle::make_none()) {
 		// This flag says skip hd textures
 		param = param | 0x200;
-		if (render_state.color_cut != ColorCut::None) {
-			param |= render_state.color_cut == ColorCut::Dithered ? 0x30 : 0x10;
-			if (render_state.semi_transparent == SemiTransparentMode::AddQuarter) param |= 0x40;
-		}
+		if (render_state.color_cut == ColorCut::Plain || render_state.color_cut == ColorCut::Dithered) param |= 0x10;
+	}
+	// A replaced texture loses the mean too.
+	const bool mean = render_state.color_cut == ColorCut::PlainMean || render_state.color_cut == ColorCut::DitheredMean;
+	if (mean) param |= 0x80;
+	if (mean || (param & 0x10)) {
+		if (render_state.color_cut == ColorCut::Dithered || render_state.color_cut == ColorCut::DitheredMean) param |= 0x20;
+		if (render_state.semi_transparent == SemiTransparentMode::AddQuarter) param |= 0x40;
 	}
 
 	for (unsigned i = 0; i < count; i++)
