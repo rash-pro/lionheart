@@ -234,9 +234,9 @@ static void feedback_contract(gpu_t *soft,gpu_t *vk,int true_color) {
     if (!host_gpu_resume(vk)) ++errors;
 }
 // Smoke: many faint sheets over each other. The PS1 cuts what each one adds or takes away to 5 bits, a quarter of it
-// again, so the faint border of a sheet does nothing and the sum stays low. True color must get the same brightness
-// and an empty border too, without the grain of the PS1's dithering.
-static void smoke_contract(gpu_t *soft,gpu_t *vk) {
+// again, so the faint border of a sheet does nothing and the sum stays low. Both kinds of color must get the same
+// brightness, and true color an empty border too, without the grain of the PS1's dithering.
+static void smoke_contract(gpu_t *soft,gpu_t *vk,int true_color) {
     static uint8_t expected[128*64*3];
     static const struct { unsigned blend, op, color; int faint; const char *name; } sheets[]={
         {3,0x2e,0x454545,1,"dithered quarter"}, {1,0x2e,0x2b2b2b,1,"dithered sum"}, {2,0x2e,0x2b2b2b,1,"dithered difference"},
@@ -295,13 +295,13 @@ static void smoke_contract(gpu_t *soft,gpu_t *vk) {
             for (int dy=0;dy<scale;++dy) for (int dx=0;dx<scale;++dx) {
                 const uint8_t *at=rgb+((y*scale+dy)*sw+(left+x)*scale+dx)*3;
                 int v=at[0];
-                light+=(v>248?248.0:v)/(scale*scale);
+                light+=(!true_color?v>>3<<3:v>248?248:v)/(double)(scale*scale);
                 if ((x==0 || x==15) && abs(v-base)>seam) seam=abs(v-base);
                 if (v!=at[(8-left)*scale*3]) grain=1;
             }
         }
         light/=4*16*19; want/=4*16*19;
-        if (fabs(light-want)>4 || (sheets[n].faint && seam) || grain) {
+        if (fabs(light-want)>4 || (true_color && ((sheets[n].faint && seam) || grain))) {
             fprintf(stderr,"smoke %s: expected=%.1f actual=%.1f border=%d grain=%d\n",sheets[n].name,want,light,seam,grain); ++errors;
         }
     }
@@ -385,7 +385,7 @@ static int replay_main(int argc,char **argv) {
     clock_gettime(CLOCK_MONOTONIC,&start);
     if (synthetic) {
         if (!asynchronous) feedback_contract(soft,vk,argc>5?atoi(argv[5]):0);
-        if (!asynchronous && argc>5 && atoi(argv[5])) smoke_contract(soft,vk);
+        if (!asynchronous) smoke_contract(soft,vk,argc>5 && atoi(argv[5]));
         display_contracts(soft,vk,argc>5?atoi(argv[5]):0);
         scene(soft); scene(vk);
         if (shutdown) { host_gpu_stop(); free(soft); free(vk); puts("{\"shutdown\":\"pass\"}"); return 0; }

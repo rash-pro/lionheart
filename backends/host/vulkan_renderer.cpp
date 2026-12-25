@@ -542,16 +542,19 @@ Vertex vertex(gpu_vertex_t v) {
     return {float(v.x),float(v.y),1.0f,unsigned(v.r)|(unsigned(v.g)<<8)|(unsigned(v.b)<<16),
             uint16_t(v.u),uint16_t(v.v)};
 }
-// How a draw's colors are cut. The PS1 cuts them to 5 bits and an added quarter again. With true color a picture that
-// is drawn over itself needs exactly that, and light that is added or taken away in many faint sheets needs the mean
-// of it. An average adds nothing up, one color for a whole polygon or rectangle has no faint border (the PS1 dithers
-// lines even then), and a texture in its own colors loses nothing unless only a quarter of it is added.
+// How a draw's colors are cut. The PS1 cuts them to 5 bits and an added quarter again. The scaled picture keeps 8 bits
+// even when it is shown with 15-bit colors, so many faint sheets of light would add up to a white patch: with 15-bit
+// colors light that is added or taken away gets the PS1's cut. With true color it gets the mean of that, without the
+// grain, and only a picture that is drawn over itself needs the cut. An average adds nothing up, one color for a whole
+// polygon or rectangle has no faint border (the PS1 dithers lines even then), and a texture in its own colors loses
+// nothing unless only a quarter of it is added.
 ColorCut color_cut(const gpu_raster_t *s,gpu_paint_t p,std::initializer_list<gpu_vertex_t> corners,bool feedback) {
     bool dithered=p.dither && !(p.textured && p.raw) && (s->mode&512);
     // A plain copy adds nothing up either: it keeps its 8 bits.
     if (feedback) return p.raw && !p.semi ? ColorCut::None : dithered ? ColorCut::Dithered : ColorCut::Plain;
     unsigned blend=(s->mode>>5)&3;
-    if (!options.true_color || !p.semi || !blend) return ColorCut::None;
+    if (!p.semi || !blend) return ColorCut::None;
+    if (!options.true_color) return dithered ? ColorCut::Dithered : ColorCut::Plain;
     if (!p.textured) return p.dither ? ColorCut::DitheredMean : ColorCut::None;
     if (p.raw) return blend==3 ? ColorCut::PlainMean : ColorCut::None;
     const gpu_vertex_t &a=*corners.begin();
